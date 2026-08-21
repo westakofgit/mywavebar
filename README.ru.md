@@ -8,7 +8,7 @@
 
 🇬🇧 [English version](README.md)
 
-![Попап MyWaveBar](docs/screenshot.png)
+![Демо MyWaveBar](docs/demo.gif)
 
 Маленький нативный плеер, который живёт в меню-баре:
 

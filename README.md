@@ -8,7 +8,7 @@
 
 🇷🇺 [Русская версия](README.ru.md)
 
-![MyWaveBar popover](docs/screenshot.png)
+![MyWaveBar demo](docs/demo.gif)
 
 A tiny native player that lives in your menu bar:
 
