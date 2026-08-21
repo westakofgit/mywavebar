@@ -1,0 +1,1449 @@
+// Yandex Music Bar — компактный плеер «Моя волна» в меню-баре macOS.
+//
+// Один бинарник, без зависимостей: неофициальный API Яндекс Музыки
+// (тот же, что у yandex-music-downloader/ymdl.py), стрим mp3 через AVPlayer.
+// Токен ищется в: $YANDEX_MUSIC_TOKEN → ~/.config/ymdl/token → ~/.secrets/yandex-music.
+//
+// UI: иконка+трек+время в трее; левый клик — попап с обложкой/контролами;
+// правый клик — меню; «булавка» превращает попап в плавающий always-on-top виджет.
+
+import AppKit
+import AVFoundation
+import Combine
+import CryptoKit
+import MediaPlayer
+import SwiftUI
+
+let APP_VERSION = "0.3.0"
+let API_BASE = "https://api.music.yandex.net"
+let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
+let DEFAULT_STATION = "user:onyourwave"
+let REPO_SLUG = "meduzkin/yandex-music-bar"
+let OAUTH_URL = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
+
+// MARK: - Token
+
+enum TokenStore {
+    static let primaryPath = NSString(string: "~/.config/ymdl/token").expandingTildeInPath
+    static let fallbackPath = NSString(string: "~/.secrets/yandex-music").expandingTildeInPath
+
+    static func load() -> String? {
+        if let env = ProcessInfo.processInfo.environment["YANDEX_MUSIC_TOKEN"],
+           !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return env.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for path in [primaryPath, fallbackPath] {
+            if let s = try? String(contentsOfFile: path, encoding: .utf8) {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            }
+        }
+        return nil
+    }
+
+    static func save(_ token: String) throws {
+        let dir = (primaryPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try token.write(toFile: primaryPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: primaryPath)
+    }
+}
+
+// MARK: - API models
+
+/// id у Яндекса приходит то числом, то строкой — нормализуем в String.
+struct FlexID: Decodable {
+    let value: String
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int.self) { value = String(i) }
+        else { value = try c.decode(String.self) }
+    }
+}
+
+struct YMEnvelope<T: Decodable>: Decodable { let result: T }
+
+struct APIArtist: Decodable { let name: String? }
+struct APIAlbum: Decodable { let title: String? }
+
+struct APITrack: Decodable {
+    let id: FlexID
+    let title: String?
+    let durationMs: Int?
+    let coverUri: String?
+    let artists: [APIArtist]?
+    let albums: [APIAlbum]?
+}
+
+struct RotorSeqItem: Decodable {
+    let track: APITrack
+    let liked: Bool?
+}
+
+struct RotorTracksResult: Decodable {
+    let batchId: String?
+    let sequence: [RotorSeqItem]
+}
+
+struct DownloadInfoItem: Decodable {
+    let codec: String?
+    let bitrateInKbps: Int?
+    let downloadInfoUrl: String?
+}
+
+struct DirectLinkInfo: Decodable {
+    let s: String
+    let ts: String
+    let path: String
+    let host: String
+}
+
+struct AccountStatusResult: Decodable {
+    struct Account: Decodable {
+        let uid: Int?
+        let displayName: String?
+    }
+    struct Plus: Decodable { let hasPlus: Bool? }
+    let account: Account
+    let plus: Plus?
+}
+
+struct LikesResult: Decodable {
+    struct Library: Decodable {
+        struct Entry: Decodable { let id: FlexID }
+        let tracks: [Entry]?
+    }
+    let library: Library?
+}
+
+// MARK: - Track (доменная модель)
+
+struct Track: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let artist: String
+    let album: String
+    let durationSec: Double
+    let coverUri: String?
+
+    static func == (a: Track, b: Track) -> Bool { a.id == b.id }
+
+    init(api t: APITrack) {
+        id = t.id.value
+        title = t.title ?? "Без названия"
+        artist = (t.artists ?? []).compactMap { $0.name }.joined(separator: ", ")
+        album = t.albums?.first?.title ?? ""
+        durationSec = Double(t.durationMs ?? 0) / 1000.0
+        coverUri = t.coverUri
+    }
+
+    func coverURL(size: Int) -> URL? {
+        guard let raw = coverUri else { return nil }
+        return URL(string: "https://" + raw.replacingOccurrences(of: "%%", with: "\(size)x\(size)"))
+    }
+}
+
+// MARK: - API client
+
+enum YMError: LocalizedError {
+    case noToken
+    case http(Int, String)
+    case badResponse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noToken: return "Нет токена"
+        case .http(let code, let ctx): return code == 401 ? "Токен не принят (401)" : "HTTP \(code): \(ctx)"
+        case .badResponse(let ctx): return "Странный ответ API: \(ctx)"
+        }
+    }
+}
+
+final class YMClient {
+    var token: String
+    private(set) var uid: Int = 0
+
+    init(token: String) { self.token = token }
+
+    private func request(_ url: URL, method: String = "GET", jsonBody: [String: Any]? = nil) async throws -> Data {
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = method
+        req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("Yandex-Music-Bar/\(APP_VERSION)", forHTTPHeaderField: "User-Agent")
+        req.setValue("ru", forHTTPHeaderField: "Accept-Language")
+        if let body = jsonBody {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            let snippet = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            throw YMError.http(code, snippet)
+        }
+        return data
+    }
+
+    private func getJSON<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
+        guard let url = URL(string: API_BASE + path) else { throw YMError.badResponse(path) }
+        let data = try await request(url)
+        return try JSONDecoder().decode(YMEnvelope<T>.self, from: data).result
+    }
+
+    func accountStatus() async throws -> AccountStatusResult {
+        let st = try await getJSON("/account/status", as: AccountStatusResult.self)
+        uid = st.account.uid ?? 0
+        return st
+    }
+
+    func waveTracks(station: String, queueAfter trackId: String?) async throws -> RotorTracksResult {
+        var path = "/rotor/station/\(station)/tracks?settings2=true"
+        if let t = trackId { path += "&queue=\(t)" }
+        return try await getJSON(path, as: RotorTracksResult.self)
+    }
+
+    /// Фидбек ротору — важен, чтобы волна адаптировалась. Ошибки глотаем.
+    func feedback(station: String, type: String, batchId: String?, trackId: String? = nil, playedSec: Double? = nil) async {
+        var path = "/rotor/station/\(station)/feedback"
+        if let b = batchId, let enc = b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            path += "?batch-id=\(enc)"
+        }
+        guard let url = URL(string: API_BASE + path) else { return }
+        var body: [String: Any] = [
+            "type": type,
+            "timestamp": Date().timeIntervalSince1970,
+            "from": "mobile-radio-" + station.replacingOccurrences(of: ":", with: "-"),
+        ]
+        if let t = trackId { body["trackId"] = t }
+        if let p = playedSec { body["totalPlayedSeconds"] = p }
+        _ = try? await request(url, method: "POST", jsonBody: body)
+    }
+
+    func directURL(trackId: String) async throws -> URL {
+        let infos = try await getJSON("/tracks/\(trackId)/download-info", as: [DownloadInfoItem].self)
+        let best = infos
+            .filter { $0.codec == "mp3" && $0.downloadInfoUrl != nil }
+            .max { ($0.bitrateInKbps ?? 0) < ($1.bitrateInKbps ?? 0) }
+        guard let info = best, let infoUrlStr = info.downloadInfoUrl,
+              let infoUrl = URL(string: infoUrlStr + "&format=json") else {
+            throw YMError.badResponse("нет mp3 в download-info")
+        }
+        let data = try await request(infoUrl)
+        let link = try JSONDecoder().decode(DirectLinkInfo.self, from: data)
+        let signSrc = SIGN_SECRET + String(link.path.dropFirst()) + link.s
+        let sign = Insecure.MD5.hash(data: Data(signSrc.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard let url = URL(string: "https://\(link.host)/get-mp3/\(sign)/\(link.ts)\(link.path)") else {
+            throw YMError.badResponse("не собрался прямой URL")
+        }
+        return url
+    }
+
+    func likedTrackIds() async throws -> Set<String> { try await libraryIds("likes") }
+    func dislikedTrackIds() async throws -> Set<String> { try await libraryIds("dislikes") }
+
+    private func libraryIds(_ kind: String) async throws -> Set<String> {
+        let res = try await getJSON("/users/\(uid)/\(kind)/tracks", as: LikesResult.self)
+        return Set((res.library?.tracks ?? []).map { $0.id.value })
+    }
+
+    func setLike(trackId: String, liked: Bool) async throws {
+        try await setMark(list: "likes", trackId: trackId, on: liked)
+    }
+
+    func setDislike(trackId: String, disliked: Bool) async throws {
+        try await setMark(list: "dislikes", trackId: trackId, on: disliked)
+    }
+
+    private func setMark(list: String, trackId: String, on: Bool) async throws {
+        let action = on ? "add-multiple" : "remove"
+        guard var comps = URLComponents(string: API_BASE + "/users/\(uid)/\(list)/tracks/\(action)") else { return }
+        comps.queryItems = [URLQueryItem(name: "track-ids", value: trackId)]
+        guard let url = comps.url else { return }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else { throw YMError.http(code, "like") }
+    }
+}
+
+// MARK: - Player model
+
+@MainActor
+final class PlayerModel: ObservableObject {
+    enum Phase {
+        case needToken
+        case idle          // токен ок, волна не запущена
+        case loading
+        case playing
+        case paused
+        case error(String)
+    }
+
+    @Published var phase: Phase = .needToken
+    @Published var current: Track?
+    @Published var elapsed: Double = 0
+    @Published var artwork: NSImage?
+    @Published var likedIds: Set<String> = []
+    @Published var dislikedIds: Set<String> = []
+    @Published var station: String = DEFAULT_STATION
+    @Published var seedTitle: String?
+    @Published var volume: Float = UserDefaults.standard.object(forKey: "volume") as? Float ?? 0.8
+    @Published var statusLine: String = ""
+    @Published var isScrubbing = false
+
+    var onTick: (() -> Void)?   // AppDelegate обновляет тайтл в трее
+
+    private var client: YMClient?
+    private let player = AVPlayer()
+    private var queue: [Track] = []
+    private var history: [Track] = []
+    private var batchId: String?
+    private var timer: Timer?
+    private var endObserver: NSObjectProtocol?
+    private var artworkTask: Task<Void, Never>?
+    private var waveStarted = false
+
+    var isPlaying: Bool { if case .playing = phase { return true }; return false }
+    var hasToken: Bool { client != nil }
+    var currentLiked: Bool { current.map { likedIds.contains($0.id) } ?? false }
+    var currentDisliked: Bool { current.map { dislikedIds.contains($0.id) } ?? false }
+    var isTrackStation: Bool { station != DEFAULT_STATION }
+
+    init() {
+        player.volume = volume
+        setupRemoteCommands()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        timer?.tolerance = 0.2
+    }
+
+    // MARK: bootstrap / token
+
+    func bootstrap() {
+        guard let token = TokenStore.load() else {
+            phase = .needToken
+            onTick?()
+            return
+        }
+        adopt(token: token, persist: false)
+    }
+
+    func resetToken() {
+        client = nil
+        phase = .needToken
+        statusLine = ""
+        onTick?()
+    }
+
+    func adopt(token: String, persist: Bool) {
+        let c = YMClient(token: token)
+        client = c
+        phase = .idle
+        statusLine = "Проверяю токен…"
+        Task {
+            do {
+                let st = try await c.accountStatus()
+                if persist { try TokenStore.save(token) }
+                let plus = st.plus?.hasPlus == true ? " · Плюс ✓" : ""
+                statusLine = "Аккаунт: \(st.account.displayName ?? String(c.uid))\(plus)"
+                likedIds = (try? await c.likedTrackIds()) ?? []
+                dislikedIds = (try? await c.dislikedTrackIds()) ?? []
+                phase = .idle
+            } catch {
+                client = nil
+                phase = .needToken
+                statusLine = "Токен не подошёл: \(error.localizedDescription)"
+            }
+            onTick?()
+        }
+    }
+
+    // MARK: wave / queue
+
+    /// Запуск станции: по умолчанию «Моя волна», либо волна по треку ("track:<id>").
+    func startWave(station newStation: String = DEFAULT_STATION, seed: String? = nil) {
+        guard let c = client else { return }
+        if newStation != station { waveStarted = false }
+        station = newStation
+        seedTitle = seed
+        queue.removeAll()
+        phase = .loading
+        statusLine = newStation == DEFAULT_STATION ? "Запускаю Мою волну…" : "Запускаю волну по треку…"
+        Task {
+            do {
+                let res = try await c.waveTracks(station: newStation, queueAfter: nil)
+                batchId = res.batchId
+                queue = res.sequence.map { Track(api: $0.track) }
+                for item in res.sequence where item.liked == true { likedIds.insert(item.track.id.value) }
+                guard !queue.isEmpty else { throw YMError.badResponse("волна вернула пустую очередь") }
+                if !waveStarted {
+                    waveStarted = true
+                    await c.feedback(station: newStation, type: "radioStarted", batchId: batchId)
+                }
+                statusLine = ""
+                advance(userSkip: false)
+            } catch {
+                phase = .error(error.localizedDescription)
+                statusLine = error.localizedDescription
+                onTick?()
+            }
+        }
+    }
+
+    /// Волна по текущему треку («слушать похожее»).
+    func startWaveFromCurrent() {
+        guard let t = current else { return }
+        startWave(station: "track:\(t.id)", seed: t.title)
+    }
+
+    /// Сбросить фильтр — вернуть обычную «Мою волну».
+    func resetToMyWave() { startWave() }
+
+    private func topUpQueueIfNeeded() {
+        guard queue.count < 2, let c = client, let lastId = (queue.last ?? current)?.id else { return }
+        Task {
+            if let res = try? await c.waveTracks(station: station, queueAfter: lastId) {
+                batchId = res.batchId
+                let known = Set(queue.map { $0.id }).union(current.map { [$0.id] } ?? [])
+                queue.append(contentsOf: res.sequence.map { Track(api: $0.track) }.filter { !known.contains($0.id) })
+                for item in res.sequence where item.liked == true { likedIds.insert(item.track.id.value) }
+            }
+        }
+    }
+
+    private func advance(userSkip: Bool) {
+        guard let c = client else { return }
+        if let cur = current {
+            history.append(cur)
+            if history.count > 50 { history.removeFirst() }
+            let played = elapsed
+            let bid = batchId
+            let st = station
+            Task { await c.feedback(station: st, type: userSkip ? "skip" : "trackFinished",
+                                    batchId: bid, trackId: cur.id, playedSec: played) }
+        }
+        guard !queue.isEmpty else {
+            phase = .loading
+            topUpQueueIfNeeded()
+            // очередь пополнится асинхронно; повторим через секунду
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, case .loading = self.phase else { return }
+                if !self.queue.isEmpty { self.advance(userSkip: false) }
+                else { self.phase = .error("Очередь волны пуста"); self.onTick?() }
+            }
+            return
+        }
+        play(track: queue.removeFirst())
+        topUpQueueIfNeeded()
+    }
+
+    private func play(track: Track) {
+        guard let c = client else { return }
+        phase = .loading
+        current = track
+        elapsed = 0
+        artwork = nil
+        onTick?()
+        loadArtwork(for: track)
+
+        Task {
+            do {
+                let url = try await c.directURL(trackId: track.id)
+                guard current?.id == track.id else { return }  // уже переключили
+                let item = AVPlayerItem(url: url)
+                if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
+                endObserver = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in self?.advance(userSkip: false) }
+                }
+                player.replaceCurrentItem(with: item)
+                player.play()
+                phase = .playing
+                statusLine = ""
+                let bid = batchId
+                let st = station
+                Task { await c.feedback(station: st, type: "trackStarted", batchId: bid, trackId: track.id) }
+                updateNowPlaying()
+            } catch {
+                phase = .error(error.localizedDescription)
+                statusLine = error.localizedDescription
+            }
+            onTick?()
+        }
+    }
+
+    private func loadArtwork(for track: Track) {
+        artworkTask?.cancel()
+        guard let url = track.coverURL(size: 300) else { return }
+        artworkTask = Task {
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let img = NSImage(data: data), !Task.isCancelled,
+                  current?.id == track.id else { return }
+            artwork = img
+            updateNowPlaying()
+        }
+    }
+
+    // MARK: controls
+
+    func togglePlay() {
+        switch phase {
+        case .playing:
+            player.pause()
+            phase = .paused
+        case .paused:
+            player.play()
+            phase = .playing
+        case .idle, .error:
+            startWave()
+        default: break
+        }
+        updateNowPlaying()
+        onTick?()
+    }
+
+    func next() { advance(userSkip: true) }
+
+    func prev() {
+        // радио не умеет «назад» — берём из своей истории, либо в начало трека
+        if elapsed > 5 || history.isEmpty {
+            seek(to: 0)
+            return
+        }
+        if let t = history.popLast() {
+            queue.insert(contentsOf: current.map { [$0] } ?? [], at: 0)
+            play(track: t)
+        }
+    }
+
+    func toggleLike() {
+        guard let c = client, let t = current else { return }
+        let newVal = !likedIds.contains(t.id)
+        if newVal { likedIds.insert(t.id) } else { likedIds.remove(t.id) }
+        Task {
+            do { try await c.setLike(trackId: t.id, liked: newVal) }
+            catch {
+                // откат, если API не принял
+                if newVal { likedIds.remove(t.id) } else { likedIds.insert(t.id) }
+                statusLine = "Лайк не сохранился: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Дизлайк: убирает лайк, добавляет в дизлайки и скипает трек.
+    func toggleDislike() {
+        guard let c = client, let t = current else { return }
+        let newVal = !dislikedIds.contains(t.id)
+        if newVal {
+            dislikedIds.insert(t.id)
+            likedIds.remove(t.id)
+            Task {
+                do { try await c.setDislike(trackId: t.id, disliked: true) }
+                catch {
+                    dislikedIds.remove(t.id)
+                    statusLine = "Дизлайк не сохранился: \(error.localizedDescription)"
+                }
+            }
+            next()
+        } else {
+            dislikedIds.remove(t.id)
+            Task { try? await c.setDislike(trackId: t.id, disliked: false) }
+        }
+    }
+
+    func seek(to seconds: Double) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        elapsed = seconds
+        updateNowPlaying()
+    }
+
+    func setVolume(_ v: Float) {
+        volume = v
+        player.volume = v
+        UserDefaults.standard.set(v, forKey: "volume")
+    }
+
+    // MARK: tick / now playing
+
+    private func tick() {
+        if isPlaying && !isScrubbing {
+            let t = player.currentTime().seconds
+            if t.isFinite { elapsed = t }
+        }
+        onTick?()
+    }
+
+    private func setupRemoteCommands() {
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in if self?.isPlaying == false { self?.togglePlay() } }; return .success
+        }
+        cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in if self?.isPlaying == true { self?.togglePlay() } }; return .success
+        }
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlay() }; return .success
+        }
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.next() }; return .success
+        }
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.prev() }; return .success
+        }
+        cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+            if let e = event as? MPChangePlaybackPositionCommandEvent {
+                Task { @MainActor in self?.seek(to: e.positionTime) }
+            }
+            return .success
+        }
+    }
+
+    private func updateNowPlaying() {
+        let center = MPNowPlayingInfoCenter.default()
+        guard let t = current else { center.nowPlayingInfo = nil; return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: t.title,
+            MPMediaItemPropertyArtist: t.artist,
+            MPMediaItemPropertyAlbumTitle: t.album,
+            MPMediaItemPropertyPlaybackDuration: t.durationSec,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if let img = artwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        }
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
+    }
+}
+
+// MARK: - Helpers
+
+func fmtTime(_ s: Double) -> String {
+    guard s.isFinite, s >= 0 else { return "0:00" }
+    let t = Int(s)
+    return String(format: "%d:%02d", t / 60, t % 60)
+}
+
+// MARK: - SwiftUI views
+
+let waveGradient = LinearGradient(
+    colors: [
+        Color(red: 1.00, green: 0.42, blue: 0.28),
+        Color(red: 0.93, green: 0.26, blue: 0.62),
+        Color(red: 0.55, green: 0.27, blue: 0.96),
+    ],
+    startPoint: .topLeading, endPoint: .bottomTrailing
+)
+
+/// Тонкий слайдер-полоска (прогресс/громкость): капсула, ховер утолщает, драг перематывает.
+struct BarSlider: View {
+    @Binding var value: Double
+    var total: Double
+    var tint: Color = .white
+    var onEditingChanged: (Bool) -> Void = { _ in }
+    @State private var hovering = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let frac = total > 0 ? Swift.min(Swift.max(value / total, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(tint.opacity(0.22))
+                Capsule().fill(tint.opacity(0.92)).frame(width: geo.size.width * CGFloat(frac))
+            }
+            .frame(height: hovering ? 6 : 4)
+            .frame(maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        onEditingChanged(true)
+                        value = Swift.max(0, Swift.min(total, Double(g.location.x / geo.size.width) * total))
+                    }
+                    .onEnded { _ in onEditingChanged(false) }
+            )
+        }
+        .frame(height: 16)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.15), value: hovering)
+    }
+}
+
+/// Иконка-кнопка с мягким ховер-скейлом.
+struct HoverIcon: View {
+    let symbol: String
+    var size: CGFloat = 14
+    var color: Color = .white
+    var disabled = false
+    var help: String = ""
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundColor(color.opacity(disabled ? 0.25 : (hovering ? 1.0 : 0.8)))
+                .scaleEffect(hovering && !disabled ? 1.15 : 1.0)
+                .frame(width: size + 12, height: size + 12)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovering = $0 }
+        .animation(.spring(response: 0.25, dampingFraction: 0.6), value: hovering)
+        .help(help)
+    }
+}
+
+struct PlayerView: View {
+    @ObservedObject var model: PlayerModel
+    var isPinned: Bool
+    var onPinToggle: () -> Void
+    @State private var playHovering = false
+
+    var body: some View {
+        Group {
+            if model.hasToken {
+                if model.current == nil { idleBody } else { playerBody }
+            } else {
+                TokenView(model: model)
+            }
+        }
+        .frame(width: 340)
+        .background(backgroundLayer)
+        .overlay(alignment: .topTrailing) {
+            HoverIcon(
+                symbol: isPinned ? "pin.slash.fill" : "pin.fill", size: 10,
+                help: isPinned ? "Вернуть в меню-бар" : "Открепить в плавающий виджет"
+            ) { onPinToggle() }
+            .padding(4)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var isLoading: Bool {
+        if case .loading = model.phase { return true }
+        return false
+    }
+
+    // фон: тёмный градиент, поверх — блюр текущей обложки
+    private var backgroundLayer: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.14, green: 0.13, blue: 0.18),
+                         Color(red: 0.08, green: 0.08, blue: 0.11)],
+                startPoint: .top, endPoint: .bottom
+            )
+            if let img = model.artwork {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .blur(radius: 55)
+                    .saturation(1.5)
+                    .opacity(0.55)
+                Color.black.opacity(0.30)
+            }
+        }
+        .clipped()
+    }
+
+    // MARK: волна ещё не запущена
+
+    private var idleBody: some View {
+        VStack(spacing: 10) {
+            Button(action: model.togglePlay) {
+                ZStack {
+                    Circle()
+                        .fill(waveGradient)
+                        .frame(width: 58, height: 58)
+                        .shadow(color: Color(red: 0.93, green: 0.26, blue: 0.62).opacity(0.5),
+                                radius: 12, y: 4)
+                    if isLoading {
+                        ProgressView().controlSize(.small).tint(.white)
+                    } else {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(.white)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Запустить Мою волну")
+            Text("Моя волна")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+            if !model.statusLine.isEmpty {
+                Text(model.statusLine)
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.55))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 22)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: играем
+
+    private var playerBody: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                cover
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.current?.title ?? "")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                    Text(model.current?.artist ?? "")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.65))
+                        .lineLimit(1)
+                    if let album = model.current?.album, !album.isEmpty {
+                        Text(album)
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.4))
+                            .lineLimit(1)
+                    }
+                    if model.isTrackStation {
+                        Text("волна по треку" + (model.seedTitle.map { ": \($0)" } ?? ""))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(Color(red: 0.95, green: 0.45, blue: 0.75))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 14)
+            }
+
+            progressRow
+            controlsRow
+
+            if !model.statusLine.isEmpty {
+                Text(model.statusLine)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.white.opacity(0.5))
+                    .lineLimit(2)
+            }
+        }
+        .padding(14)
+    }
+
+    private var cover: some View {
+        Group {
+            if let img = model.artwork {
+                Image(nsImage: img).resizable().scaledToFill()
+            } else {
+                ZStack {
+                    Rectangle().fill(Color.white.opacity(0.08))
+                    Image(systemName: "music.note")
+                        .font(.system(size: 26))
+                        .foregroundColor(.white.opacity(0.4))
+                }
+            }
+        }
+        .frame(width: 84, height: 84)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+    }
+
+    private var progressRow: some View {
+        let dur = Swift.max(model.current?.durationSec ?? 1, 1)
+        return HStack(spacing: 8) {
+            Text(fmtTime(model.elapsed))
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundColor(.white.opacity(0.6))
+                .frame(width: 32, alignment: .leading)
+            BarSlider(
+                value: Binding(
+                    get: { Swift.min(model.elapsed, dur) },
+                    set: { model.elapsed = $0 }
+                ),
+                total: dur,
+                onEditingChanged: { editing in
+                    model.isScrubbing = editing
+                    if !editing { model.seek(to: model.elapsed) }
+                }
+            )
+            Text(fmtTime(dur))
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundColor(.white.opacity(0.6))
+                .frame(width: 32, alignment: .trailing)
+        }
+    }
+
+    private var controlsRow: some View {
+        HStack(spacing: 0) {
+            HoverIcon(
+                symbol: model.currentLiked ? "heart.fill" : "heart",
+                size: 15,
+                color: model.currentLiked ? Color(red: 1.0, green: 0.3, blue: 0.4) : .white,
+                disabled: model.current == nil,
+                help: "Лайк"
+            ) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
+            }
+
+            HoverIcon(
+                symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                size: 13,
+                color: model.currentDisliked ? Color.orange : .white,
+                disabled: model.current == nil,
+                help: "Дизлайк (трек скипнется и больше не появится)"
+            ) {
+                model.toggleDislike()
+            }
+
+            Spacer()
+
+            HoverIcon(symbol: "backward.fill", size: 15,
+                      disabled: model.current == nil, help: "Назад") { model.prev() }
+
+            playButton.padding(.horizontal, 12)
+
+            HoverIcon(symbol: "forward.fill", size: 15,
+                      disabled: !model.hasToken, help: "Дальше") { model.next() }
+
+            Spacer()
+
+            HoverIcon(
+                symbol: "dot.radiowaves.left.and.right",
+                size: 12,
+                color: model.isTrackStation ? Color(red: 0.95, green: 0.45, blue: 0.75) : .white,
+                disabled: model.current == nil,
+                help: model.isTrackStation
+                    ? "Сбросить фильтр — вернуть Мою волну"
+                    : "Запустить волну по этому треку"
+            ) {
+                if model.isTrackStation { model.resetToMyWave() }
+                else { model.startWaveFromCurrent() }
+            }
+
+            HStack(spacing: 5) {
+                Image(systemName: volumeSymbol)
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.55))
+                    .frame(width: 14)
+                BarSlider(
+                    value: Binding(
+                        get: { Double(model.volume) },
+                        set: { model.setVolume(Float($0)) }
+                    ),
+                    total: 1.0
+                )
+                .frame(width: 56)
+            }
+        }
+    }
+
+    private var playButton: some View {
+        Button(action: model.togglePlay) {
+            ZStack {
+                Circle()
+                    .fill(.white)
+                    .frame(width: 40, height: 40)
+                    .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.black.opacity(0.85))
+                }
+            }
+            .scaleEffect(playHovering ? 1.07 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .onHover { playHovering = $0 }
+        .animation(.spring(response: 0.25, dampingFraction: 0.6), value: playHovering)
+        .help("Play/Pause")
+    }
+
+    private var volumeSymbol: String {
+        if model.volume < 0.01 { return "speaker.slash.fill" }
+        if model.volume < 0.5 { return "speaker.wave.1.fill" }
+        return "speaker.wave.2.fill"
+    }
+}
+
+struct TokenView: View {
+    @ObservedObject var model: PlayerModel
+    @State private var tokenInput = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(waveGradient).frame(width: 26, height: 26)
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white)
+                }
+                Text("Токен Яндекс Музыки")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            Text("Открой страницу OAuth, подтверди доступ — в адресной строке будет access_token=…  Скопируй его сюда. Токен сохранится в ~/.config/ymdl/token (общий с ymdl).")
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+            Button(action: {
+                if let url = URL(string: OAUTH_URL) { NSWorkspace.shared.open(url) }
+            }) {
+                Text("Открыть страницу токена")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(waveGradient))
+            }
+            .buttonStyle(.plain)
+            HStack {
+                SecureField("Вставь токен…", text: $tokenInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
+                Button("Сохранить") {
+                    let t = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !t.isEmpty else { return }
+                    model.adopt(token: t, persist: true)
+                }
+                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !model.statusLine.isEmpty {
+                Text(model.statusLine)
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+    }
+}
+
+// MARK: - Floating panel (открепляемый виджет)
+
+final class FloatingPanel: NSPanel {
+    init(content: NSView) {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 344, height: 150),
+            styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        isMovableByWindowBackground = true
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        becomesKeyOnlyIfNeeded = true
+        isReleasedWhenClosed = false
+        contentView = content
+        setFrameAutosaveName("YMBarFloatingPanel")
+    }
+    override var canBecomeKey: Bool { true }
+}
+
+/// Безрамочная панель-«попап», которую мы сами позиционируем под иконкой в трее.
+/// NSPopover в accessory-приложениях глючит (не закрывается transient, съезжает
+/// позиция), поэтому рисуем свою.
+final class AnchoredPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
+// MARK: - GitHub releases (проверка обновлений)
+
+struct GHRelease: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let browser_download_url: String
+    }
+    let tag_name: String
+    let assets: [Asset]
+    let html_url: String
+}
+
+/// "v0.3.1" > APP_VERSION ?
+func isNewerVersion(_ tag: String) -> Bool {
+    func parts(_ s: String) -> [Int] {
+        s.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            .split(separator: ".").map { Int($0) ?? 0 }
+    }
+    let a = parts(tag), b = parts(APP_VERSION)
+    for i in 0..<Swift.max(a.count, b.count) {
+        let x = i < a.count ? a[i] : 0
+        let y = i < b.count ? b[i] : 0
+        if x != y { return x > y }
+    }
+    return false
+}
+
+// MARK: - App delegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var statusItem: NSStatusItem!
+    let model = PlayerModel()
+    var anchored: AnchoredPanel?
+    var panel: FloatingPanel?
+    var isPinned = UserDefaults.standard.bool(forKey: "pinned")
+    var clickMonitorGlobal: Any?
+    var clickMonitorLocal: Any?
+    var pendingRelease: GHRelease?   // найденное обновление (новее APP_VERSION)
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(statusClicked(_:))
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
+        model.onTick = { [weak self] in self?.refreshTitle() }
+        model.bootstrap()
+        refreshTitle()
+
+        if isPinned { showPanel() }
+
+        // проверка обновлений: через пару секунд после старта и дальше раз в 6 часов
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.checkForUpdates(interactive: false)
+        }
+        Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkForUpdates(interactive: false) }
+        }
+    }
+
+    // MARK: title
+
+    var trayCompact: Bool {
+        get { UserDefaults.standard.object(forKey: "trayCompact") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "trayCompact") }
+    }
+
+    func refreshTitle() {
+        guard let btn = statusItem.button else { return }
+        let (text, symbol): (String, String) = {
+            if !model.hasToken { return ("", "music.note") }
+            switch model.phase {
+            case .playing, .paused, .loading:
+                guard let t = model.current else { return ("", "music.note") }
+                let icon = model.isPlaying ? "play.fill" : "pause.fill"
+                let time = fmtTime(model.elapsed)
+                if trayCompact { return (" \(time)", icon) }
+                var name = "\(t.title) — \(t.artist)"
+                if name.count > 24 { name = String(name.prefix(23)) + "…" }
+                return (" \(name)  \(time)", icon)
+            case .error:
+                return ("", "exclamationmark.triangle")
+            default:
+                return ("", "music.note")
+            }
+        }()
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Yandex Music")
+        btn.imagePosition = text.isEmpty ? .imageOnly : .imageLeading
+        btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        btn.title = text
+        btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)" }
+            ?? (model.hasToken ? "Yandex Music Bar" : "Yandex Music Bar — нужен токен (клик)")
+
+        // окна подстраиваем под высоту контента (token-view ↔ плеер)
+        if let p = panel, p.isVisible, let cv = p.contentView {
+            let fit = cv.fittingSize
+            if fit.height > 10, abs(cv.frame.height - fit.height) > 2 {
+                p.setContentSize(fit)
+            }
+        }
+        if let a = anchored, a.isVisible, let cv = a.contentView {
+            let fit = cv.fittingSize
+            if fit.height > 10, abs(a.frame.height - fit.height) > 2 {
+                let top = a.frame.maxY  // растём вниз, верх остаётся под иконкой
+                a.setContentSize(fit)
+                a.setFrameOrigin(NSPoint(x: a.frame.origin.x, y: top - fit.height))
+            }
+        }
+    }
+
+    // MARK: clicks
+
+    @objc func statusClicked(_ sender: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            showMenu()
+            return
+        }
+        if isPinned {
+            // виджет уже на столе — просто поднимем его
+            panel?.orderFrontRegardless()
+            return
+        }
+        toggleAnchored()
+    }
+
+    func makeHostingView() -> NSView {
+        let view = PlayerView(model: model, isPinned: isPinned) { [weak self] in self?.togglePin() }
+        return NSHostingView(rootView: view)
+    }
+
+    // MARK: попап под иконкой (своя панель вместо NSPopover)
+
+    func toggleAnchored() {
+        if anchored != nil {
+            closeAnchored()
+            return
+        }
+        guard let btn = statusItem.button, let btnWindow = btn.window else { return }
+
+        let hv = makeHostingView()
+        var size = hv.fittingSize
+        if size.width < 10 { size = NSSize(width: 340, height: 160) }
+
+        let p = AnchoredPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .popUpMenu
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isReleasedWhenClosed = false
+        p.contentView = hv
+
+        // позиция: по центру под иконкой, с зажимом в границы экрана
+        let btnRect = btnWindow.convertToScreen(btn.convert(btn.bounds, to: nil))
+        var x = btnRect.midX - size.width / 2
+        if let screen = btnWindow.screen ?? NSScreen.main {
+            x = Swift.min(Swift.max(x, screen.visibleFrame.minX + 8),
+                          screen.visibleFrame.maxX - size.width - 8)
+        }
+        p.setFrameOrigin(NSPoint(x: x, y: btnRect.minY - size.height - 6))
+
+        p.orderFrontRegardless()
+        p.makeKey()
+        anchored = p
+        installClickMonitors()
+    }
+
+    func closeAnchored() {
+        removeClickMonitors()
+        anchored?.close()
+        anchored = nil
+    }
+
+    private func installClickMonitors() {
+        // клик в другом приложении
+        clickMonitorGlobal = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in self?.closeAnchored() }
+        }
+        // клик в нашем приложении, но вне попапа (кроме кнопки в трее — ей рулит statusClicked)
+        clickMonitorLocal = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] ev in
+            if let self, let a = self.anchored,
+               ev.window !== a, ev.window !== self.statusItem.button?.window {
+                self.closeAnchored()
+            }
+            return ev
+        }
+    }
+
+    private func removeClickMonitors() {
+        if let m = clickMonitorGlobal { NSEvent.removeMonitor(m); clickMonitorGlobal = nil }
+        if let m = clickMonitorLocal { NSEvent.removeMonitor(m); clickMonitorLocal = nil }
+    }
+
+    func togglePin() {
+        isPinned.toggle()
+        UserDefaults.standard.set(isPinned, forKey: "pinned")
+        closeAnchored()
+        if isPinned {
+            showPanel()
+        } else {
+            panel?.close()
+            panel = nil
+        }
+    }
+
+    func showPanel() {
+        let hv = makeHostingView()
+        if panel == nil {
+            let p = FloatingPanel(content: hv)
+            p.delegate = self
+            panel = p
+        } else {
+            panel?.contentView = hv
+        }
+        if let p = panel {
+            let fit = hv.fittingSize
+            if fit.height > 10 { p.setContentSize(fit) }
+            p.orderFrontRegardless()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? FloatingPanel) === panel {
+            isPinned = false
+            UserDefaults.standard.set(false, forKey: "pinned")
+            panel = nil
+        }
+    }
+
+    // MARK: updates
+
+    func checkForUpdates(interactive: Bool) {
+        Task {
+            var rel: GHRelease?
+            if let url = URL(string: "https://api.github.com/repos/\(REPO_SLUG)/releases/latest") {
+                var req = URLRequest(url: url, timeoutInterval: 15)
+                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    rel = try? JSONDecoder().decode(GHRelease.self, from: data)
+                }
+            }
+            if let rel, isNewerVersion(rel.tag_name) {
+                pendingRelease = rel
+                if interactive { offerUpdate(rel) }
+            } else if interactive {
+                alertInfo(rel == nil
+                    ? "Не удалось проверить обновления (нет сети или GitHub недоступен)."
+                    : "У тебя последняя версия — v\(APP_VERSION).")
+            }
+        }
+    }
+
+    func offerUpdate(_ rel: GHRelease) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Доступно обновление \(rel.tag_name)"
+        a.informativeText = "Сейчас установлена v\(APP_VERSION). Обновить? Приложение перезапустится."
+        a.addButton(withTitle: "Обновить")
+        a.addButton(withTitle: "Позже")
+        if a.runModal() == .alertFirstButtonReturn { installUpdate(rel) }
+    }
+
+    func installUpdate(_ rel: GHRelease) {
+        let appPath = Bundle.main.bundlePath
+        guard appPath.hasSuffix(".app"),
+              let asset = rel.assets.first(where: { $0.name.hasSuffix(".zip") }),
+              let url = URL(string: asset.browser_download_url) else {
+            // dev-режим (голый бинарник) или нет zip-ассета — просто откроем Releases
+            if let u = URL(string: "https://github.com/\(REPO_SLUG)/releases") { NSWorkspace.shared.open(u) }
+            return
+        }
+        model.statusLine = "Скачиваю \(rel.tag_name)…"
+        Task {
+            do {
+                let (tmpZip, _) = try await URLSession.shared.download(from: url)
+                let workDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ymbar-update-\(rel.tag_name)")
+                try? FileManager.default.removeItem(at: workDir)
+                try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+                let unzip = Process()
+                unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                unzip.arguments = ["-x", "-k", tmpZip.path, workDir.path]
+                try unzip.run()
+                unzip.waitUntilExit()
+                guard unzip.terminationStatus == 0,
+                      let newApp = try FileManager.default.contentsOfDirectory(atPath: workDir.path)
+                          .first(where: { $0.hasSuffix(".app") }) else {
+                    throw YMError.badResponse("архив обновления не распаковался")
+                }
+                try FileManager.default.removeItem(atPath: appPath)
+                try FileManager.default.moveItem(
+                    atPath: workDir.appendingPathComponent(newApp).path, toPath: appPath)
+                let reopen = Process()
+                reopen.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                reopen.arguments = ["-n", appPath]
+                try reopen.run()
+                NSApp.terminate(nil)
+            } catch {
+                model.statusLine = ""
+                alertInfo("Обновление не удалось: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func alertInfo(_ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Yandex Music Bar"
+        a.informativeText = text
+        a.runModal()
+    }
+
+    // MARK: menu (правый клик)
+
+    func showMenu() {
+        closeAnchored()
+        let menu = NSMenu()
+        let waveTitle = model.current == nil ? "▶ Запустить Мою волну" : "↻ Перезапустить волну"
+        menu.addItem(withTitle: waveTitle, action: #selector(menuWave), keyEquivalent: "").target = self
+        if model.current != nil {
+            if model.isTrackStation {
+                menu.addItem(withTitle: "Сбросить фильтр — вернуть Мою волну",
+                             action: #selector(menuResetStation), keyEquivalent: "").target = self
+            } else {
+                menu.addItem(withTitle: "Волна по текущему треку",
+                             action: #selector(menuTrackStation), keyEquivalent: "").target = self
+            }
+        }
+        menu.addItem(withTitle: isPinned ? "Прикрепить обратно в меню-бар" : "Открепить в плавающий виджет",
+                     action: #selector(menuPin), keyEquivalent: "").target = self
+        let compactItem = NSMenuItem(title: "Показывать трек в меню-баре",
+                                     action: #selector(menuToggleCompact), keyEquivalent: "")
+        compactItem.target = self
+        compactItem.state = trayCompact ? .off : .on
+        menu.addItem(compactItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Сменить токен…", action: #selector(menuResetToken), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        if let rel = pendingRelease {
+            menu.addItem(withTitle: "⬆ Обновить до \(rel.tag_name)…",
+                         action: #selector(menuInstallUpdate), keyEquivalent: "").target = self
+        } else {
+            menu.addItem(withTitle: "Проверить обновления…",
+                         action: #selector(menuCheckUpdates), keyEquivalent: "").target = self
+        }
+        menu.addItem(withTitle: "Yandex Music Bar v\(APP_VERSION)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        DispatchQueue.main.async { [weak self] in self?.statusItem.menu = nil }
+    }
+
+    @objc func menuWave() { model.startWave(station: model.station, seed: model.seedTitle) }
+    @objc func menuTrackStation() { model.startWaveFromCurrent() }
+    @objc func menuResetStation() { model.resetToMyWave() }
+    @objc func menuCheckUpdates() { checkForUpdates(interactive: true) }
+    @objc func menuInstallUpdate() { if let rel = pendingRelease { offerUpdate(rel) } }
+    @objc func menuPin() { togglePin() }
+    @objc func menuToggleCompact() {
+        trayCompact.toggle()
+        refreshTitle()
+    }
+    @objc func menuResetToken() {
+        model.resetToken()
+        if isPinned { showPanel() } else if anchored == nil { toggleAnchored() }
+    }
+}
+
+// MARK: - main
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+}

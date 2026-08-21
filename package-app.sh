@@ -1,0 +1,42 @@
+#!/bin/bash
+# Упаковывает собранный бинарник в .app-бандл (меню-бар агент, без иконки в доке).
+# Ad-hoc подпись — достаточно для локального запуска на Apple Silicon.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+BIN="yandex-music-bar"
+APP="Yandex Music Bar.app"
+
+if [ ! -x "$BIN" ]; then
+  echo "missing built binary '$BIN' — run ./build.sh first" >&2
+  exit 1
+fi
+
+VERSION=$(grep '^let APP_VERSION' main.swift | sed 's/.*"\(.*\)".*/\1/')
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
+
+cp "$BIN" "$APP/Contents/MacOS/$BIN"
+
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>            <string>Yandex Music Bar</string>
+  <key>CFBundleDisplayName</key>     <string>Yandex Music Bar</string>
+  <key>CFBundleIdentifier</key>      <string>ru.meduzkin.yandex-music-bar</string>
+  <key>CFBundleVersion</key>         <string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key> <string>${VERSION}</string>
+  <key>CFBundleExecutable</key>      <string>${BIN}</string>
+  <key>CFBundlePackageType</key>     <string>APPL</string>
+  <key>LSMinimumSystemVersion</key>  <string>13.0</string>
+  <key>LSUIElement</key>             <true/>
+  <key>NSHighResolutionCapable</key> <true/>
+</dict>
+</plist>
+EOF
+
+codesign --force --sign - "$APP"
+echo "packaged: $(pwd)/$APP (v${VERSION})"
