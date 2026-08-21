@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.4.0"
+let APP_VERSION = "0.5.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -65,7 +65,10 @@ struct FlexID: Decodable {
 struct YMEnvelope<T: Decodable>: Decodable { let result: T }
 
 struct APIArtist: Decodable { let name: String? }
-struct APIAlbum: Decodable { let title: String? }
+struct APIAlbum: Decodable {
+    let id: FlexID?
+    let title: String?
+}
 
 struct APITrack: Decodable {
     let id: FlexID
@@ -126,6 +129,7 @@ struct Track: Identifiable, Equatable {
     let album: String
     let durationSec: Double
     let coverUri: String?
+    let albumId: String?
 
     static func == (a: Track, b: Track) -> Bool { a.id == b.id }
 
@@ -136,6 +140,15 @@ struct Track: Identifiable, Equatable {
         album = t.albums?.first?.title ?? ""
         durationSec = Double(t.durationMs ?? 0) / 1000.0
         coverUri = t.coverUri
+        albumId = t.albums?.first?.id?.value
+    }
+
+    /// Страница трека на music.yandex.ru («полнобраузерный режим»).
+    var webURL: URL? {
+        if let a = albumId {
+            return URL(string: "https://music.yandex.ru/album/\(a)/track/\(id)")
+        }
+        return URL(string: "https://music.yandex.ru/track/\(id)")
     }
 
     func coverURL(size: Int) -> URL? {
@@ -556,6 +569,14 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// «Полнобраузерный режим»: открыть текущий трек на music.yandex.ru,
+    /// поставив локальное воспроизведение на паузу (иначе будут играть два разом).
+    func openInBrowser() {
+        guard let t = current, let url = t.webURL else { return }
+        if isPlaying { togglePlay() }
+        NSWorkspace.shared.open(url)
+    }
+
     func seek(to seconds: Double) {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
         elapsed = seconds
@@ -718,10 +739,18 @@ struct PlayerView: View {
         .frame(width: 340)
         .background(backgroundLayer)
         .overlay(alignment: .topTrailing) {
-            HoverIcon(
-                symbol: isPinned ? "pin.slash.fill" : "pin.fill", size: 10,
-                help: isPinned ? "Вернуть в меню-бар" : "Открепить в плавающий виджет"
-            ) { onPinToggle() }
+            HStack(spacing: 0) {
+                if model.current != nil {
+                    HoverIcon(
+                        symbol: "arrow.up.forward.app.fill", size: 10,
+                        help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
+                    ) { model.openInBrowser() }
+                }
+                HoverIcon(
+                    symbol: isPinned ? "pin.slash.fill" : "pin.fill", size: 10,
+                    help: isPinned ? "Вернуть в меню-бар" : "Открепить в плавающий виджет"
+                ) { onPinToggle() }
+            }
             .padding(4)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1391,6 +1420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let waveTitle = model.current == nil ? "▶ Запустить Мою волну" : "↻ Перезапустить волну"
         menu.addItem(withTitle: waveTitle, action: #selector(menuWave), keyEquivalent: "").target = self
         if model.current != nil {
+            menu.addItem(withTitle: "Открыть в браузере",
+                         action: #selector(menuOpenInBrowser), keyEquivalent: "").target = self
             if model.isTrackStation {
                 menu.addItem(withTitle: "Сбросить фильтр — вернуть Мою волну",
                              action: #selector(menuResetStation), keyEquivalent: "").target = self
@@ -1433,6 +1464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func menuWave() { model.startWave(station: model.station, seed: model.seedTitle) }
     @objc func menuTrackStation() { model.startWaveFromCurrent() }
+    @objc func menuOpenInBrowser() { model.openInBrowser() }
     @objc func menuResetStation() { model.resetToMyWave() }
     @objc func menuCheckUpdates() { checkForUpdates(interactive: true) }
     @objc func menuInstallUpdate() { if let rel = pendingRelease { offerUpdate(rel) } }

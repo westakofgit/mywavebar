@@ -15,6 +15,7 @@ A tiny native player that lives in your menu bar:
 - **Menu bar**: play state icon + elapsed time (compact by default; track title optional via right-click menu).
 - **Left click** — dark popover: blurred cover-art background, artwork, seekable progress bar, prev / play / next, like ❤️ / dislike 👎 (dislike also skips), volume.
 - **Track radio** — the radio button starts a wave seeded by the current track («слушать похожее»); press it again to reset the filter and return to your regular My Wave.
+- **Full browser mode** — the ↗ button (and a menu item) opens the current track's page on music.yandex.ru in your default browser, pausing local playback so the two don't overlap.
 - **Pin button** — detaches the popover into a floating always-on-top desktop widget (position is remembered; closing it re-docks to the menu bar).
 - **Right click** — menu: restart wave, pin/unpin, tray display mode, launch at login, change token, quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
