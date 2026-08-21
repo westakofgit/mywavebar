@@ -12,9 +12,10 @@ import AVFoundation
 import Combine
 import CryptoKit
 import MediaPlayer
+import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.3.0"
+let APP_VERSION = "0.3.1"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -1405,6 +1406,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         compactItem.target = self
         compactItem.state = trayCompact ? .off : .on
         menu.addItem(compactItem)
+        if Bundle.main.bundlePath.hasSuffix(".app") {
+            let loginItem = NSMenuItem(title: "Запускать при входе",
+                                       action: #selector(menuToggleLaunchAtLogin), keyEquivalent: "")
+            loginItem.target = self
+            loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            menu.addItem(loginItem)
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Сменить токен…", action: #selector(menuResetToken), keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -1429,6 +1437,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func menuCheckUpdates() { checkForUpdates(interactive: true) }
     @objc func menuInstallUpdate() { if let rel = pendingRelease { offerUpdate(rel) } }
     @objc func menuPin() { togglePin() }
+    @objc func menuToggleLaunchAtLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            alertInfo("Не получилось переключить автозапуск: \(error.localizedDescription)")
+        }
+    }
     @objc func menuToggleCompact() {
         trayCompact.toggle()
         refreshTitle()

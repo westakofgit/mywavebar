@@ -36,7 +36,7 @@ Or grab `Yandex.Music.Bar.app.zip` from [Releases](https://github.com/meduzkin/y
 xattr -d com.apple.quarantine "Yandex Music Bar.app"
 ```
 
-Autostart: System Settings → General → Login Items → add the .app.
+Autostart: right-click the menu-bar icon → «Запускать при входе» (registers a native Login Item via `SMAppService`).
 
 ## Token
 

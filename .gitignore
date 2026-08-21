@@ -4,4 +4,4 @@ yandex-music-bar.arm64
 yandex-music-bar.x86_64
 Yandex Music Bar.app/
 *.zip
-scripts/publish.sh
+scripts/
