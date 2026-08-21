@@ -1,7 +1,7 @@
 .DS_Store
-yandex-music-bar
-yandex-music-bar.arm64
-yandex-music-bar.x86_64
-Yandex Music Bar.app/
+mywavebar
+mywavebar.arm64
+mywavebar.x86_64
+MyWaveBar.app/
 *.zip
 scripts/

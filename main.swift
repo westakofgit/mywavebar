@@ -1,4 +1,4 @@
-// Yandex Music Bar — компактный плеер «Моя волна» в меню-баре macOS.
+// MyWaveBar — компактный плеер «Моя волна» в меню-баре macOS.
 //
 // Один бинарник, без зависимостей: неофициальный API Яндекс Музыки
 // (тот же, что у yandex-music-downloader/ymdl.py), стрим mp3 через AVPlayer.
@@ -15,11 +15,11 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.3.1"
+let APP_VERSION = "0.4.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
-let REPO_SLUG = "meduzkin/yandex-music-bar"
+let REPO_SLUG = "meduzkin/mywavebar"
 let OAUTH_URL = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
 
 // MARK: - Token
@@ -170,7 +170,7 @@ final class YMClient {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.httpMethod = method
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("Yandex-Music-Bar/\(APP_VERSION)", forHTTPHeaderField: "User-Agent")
+        req.setValue("MyWaveBar/\(APP_VERSION)", forHTTPHeaderField: "User-Agent")
         req.setValue("ru", forHTTPHeaderField: "Accept-Language")
         if let body = jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1153,7 +1153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         btn.title = text
         btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)" }
-            ?? (model.hasToken ? "Yandex Music Bar" : "Yandex Music Bar — нужен токен (клик)")
+            ?? (model.hasToken ? "MyWaveBar" : "MyWaveBar — нужен токен (клик)")
 
         // окна подстраиваем под высоту контента (token-view ↔ плеер)
         if let p = panel, p.isVisible, let cv = p.contentView {
@@ -1378,7 +1378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func alertInfo(_ text: String) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = "Yandex Music Bar"
+        a.messageText = "MyWaveBar"
         a.informativeText = text
         a.runModal()
     }
@@ -1423,7 +1423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menu.addItem(withTitle: "Проверить обновления…",
                          action: #selector(menuCheckUpdates), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: "Yandex Music Bar v\(APP_VERSION)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "MyWaveBar v\(APP_VERSION)", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         statusItem.menu = menu

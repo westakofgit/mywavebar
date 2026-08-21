@@ -4,8 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-BIN="yandex-music-bar"
-APP="Yandex Music Bar.app"
+BIN="mywavebar"
+APP="MyWaveBar.app"
 
 if [ ! -x "$BIN" ]; then
   echo "missing built binary '$BIN' — run ./build.sh first" >&2
@@ -15,21 +15,23 @@ fi
 VERSION=$(grep '^let APP_VERSION' main.swift | sed 's/.*"\(.*\)".*/\1/')
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BIN" "$APP/Contents/MacOS/$BIN"
+[ -f assets/MyWaveBar.icns ] && cp assets/MyWaveBar.icns "$APP/Contents/Resources/MyWaveBar.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key>            <string>Yandex Music Bar</string>
-  <key>CFBundleDisplayName</key>     <string>Yandex Music Bar</string>
-  <key>CFBundleIdentifier</key>      <string>ru.meduzkin.yandex-music-bar</string>
+  <key>CFBundleName</key>            <string>MyWaveBar</string>
+  <key>CFBundleDisplayName</key>     <string>MyWaveBar</string>
+  <key>CFBundleIdentifier</key>      <string>ru.meduzkin.mywavebar</string>
   <key>CFBundleVersion</key>         <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key> <string>${VERSION}</string>
   <key>CFBundleExecutable</key>      <string>${BIN}</string>
+  <key>CFBundleIconFile</key>        <string>MyWaveBar</string>
   <key>CFBundlePackageType</key>     <string>APPL</string>
   <key>LSMinimumSystemVersion</key>  <string>13.0</string>
   <key>LSUIElement</key>             <true/>
