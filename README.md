@@ -30,10 +30,10 @@ cd yandex-music-bar
 open "Yandex Music Bar.app"
 ```
 
-Or grab `Yandex.Music.Bar.app.zip` from [Releases](https://github.com/meduzkin/yandex-music-bar/releases), unzip and run. The bundle is ad-hoc signed, so after a browser download Gatekeeper will complain once — right-click → Open, or:
+Or grab `Yandex.Music.Bar.app.zip` from [Releases](https://github.com/meduzkin/yandex-music-bar/releases), unzip and run. The bundle is ad-hoc signed (no Apple Developer ID), so Gatekeeper will block the first launch of a browser download: open it once, dismiss the warning, then System Settings → Privacy & Security → **Open Anyway** (on macOS 14 and older, right-click → Open also works). Or just clear the quarantine flag instead:
 
 ```bash
-xattr -d com.apple.quarantine "Yandex Music Bar.app"
+xattr -dr com.apple.quarantine "Yandex Music Bar.app"
 ```
 
 Autostart: right-click the menu-bar icon → «Запускать при входе» (registers a native Login Item via `SMAppService`).
