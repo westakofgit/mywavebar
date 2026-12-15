@@ -12,10 +12,14 @@ An unofficial Yandex Music player for the macOS menu bar. This fork of [MyWaveBa
 
 Click the menu bar icon and choose a tab below the playback controls. Click the selected tab again to collapse the list.
 
-- **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
 - **Любимые** loads your liked tracks in library order, one batch at a time.
-- **Исполнители** lists the artists you have liked. Click an artist to browse their tracks.
+- **Исполнители** lists your favorite artists. Choose **Слушать все песни** to play all songs or **Все треки** to browse. Albums appear newest first. Click ▶ to play an album or click its cover to browse the track list.
+- **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
 - **Поиск** searches for artists and tracks together. Scroll horizontally through the artists. The arrow next to an artist’s name takes you back to the same search.
+
+Shuffle in a list header starts playback with a random track. Shuffle next to the like and dislike buttons changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
+
+Click the list name and chevron below the current song to show or hide the queue. The app remembers this preference. After a restart, the queue becomes available when you pick music again.
 
 Playback continues in order when you close the menu or browse another tab. The player stops at the end of the list. To resume recommendations, right-click the menu bar icon and choose **Запустить Мою волну**.
 
