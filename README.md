@@ -15,13 +15,17 @@ Click the menu bar icon and choose a tab below the playback controls. Click the 
 - **Любимые** loads your liked tracks in library order, one batch at a time.
 - **Исполнители** lists your favorite artists. Choose **Слушать все песни** to play all songs or **Все треки** to browse. Albums appear newest first. Click ▶ to play an album or click its cover to browse the track list.
 - **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
-- **Поиск** finds artists, albums and tracks in one search. Scroll the artist and album rows horizontally. Click an album to browse its tracks or use the back arrow to return to the same search.
+- **Поиск** finds artists, albums, playlists and tracks in one search. Scroll the rows horizontally. Click an album or playlist to browse its tracks or use the back arrow to return to the same search.
+
+Click the heart next to an artist or playlist in search, in your library or on its page to save it to your Yandex Music favorites. Click again to remove the favorite. Your own playlists stay in **Плейлисты**. Removing a favorite keeps all tracks and your current queue intact.
 
 Shuffle in a list header starts playback with a random track. Shuffle next to the like and dislike buttons changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
 
 Click the list name and chevron below the current song to show or hide the queue. The app remembers this preference.
 
 ## Track shortcuts
+
+Right-click the menu bar icon and choose **Открыть исполнителя** or **Открыть альбом** to open the current artist or album in the player while playback continues. For collaborations, choose an artist from the submenu.
 
 Click an artist’s name to open their page or click cover art to open the album. These shortcuts work in the player and track lists. For collaborations you can select an individual artist.
 

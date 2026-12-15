@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.10.0"
+let APP_VERSION = "0.11.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -201,7 +201,7 @@ struct LikesResult: Decodable {
 }
 
 struct YMPlaylist: Codable, Identifiable, Hashable {
-    struct Owner: Codable, Hashable { let uid: FlexID? }
+    struct Owner: Codable, Hashable { let uid: FlexID?; let name: String?; let login: String? }
     let owner: Owner?
     let uid: FlexID?
     let kind: FlexID?
@@ -210,8 +210,33 @@ struct YMPlaylist: Codable, Identifiable, Hashable {
     let trackCount: Int?
 
     var ownerID: String? { owner?.uid?.value ?? uid?.value }
+    var favoriteID: String? {
+        guard let ownerID, !ownerID.isEmpty, let kind = kind?.value, !kind.isEmpty else { return nil }
+        return "\(ownerID):\(kind)"
+    }
     var id: String { playlistUuid ?? "\(ownerID ?? ""):\(kind?.value ?? "")" }
     var name: String { title ?? "Без названия" }
+}
+
+enum FavoriteKind: String { case artist, playlist }
+
+enum LibraryFavorite {
+    case artist(YMArtist)
+    case playlist(YMPlaylist)
+
+    var kind: FavoriteKind {
+        switch self {
+        case .artist: return .artist
+        case .playlist: return .playlist
+        }
+    }
+
+    var id: String? {
+        switch self {
+        case .artist(let artist): return artist.id.value
+        case .playlist(let playlist): return playlist.favoriteID
+        }
+    }
 }
 
 struct SavedPlaylist: Decodable { let playlist: YMPlaylist? }
@@ -235,6 +260,7 @@ struct MusicSearch: Decodable {
     let tracks: Matches<APITrack>?
     let artists: Matches<ArtistEntry>?
     let albums: Matches<YMAlbum>?
+    let playlists: Matches<YMPlaylist>?
 }
 
 // MARK: - Track (доменная модель)
@@ -418,13 +444,20 @@ final class YMClient {
         try await getJSON("/users/\(uid)/playlists/list", as: [YMPlaylist].self)
     }
 
-    func playlists() async throws -> [YMPlaylist] {
-        let own = try await ownPlaylists()
-        // Сохранённые плейлисты могут принадлежать другим пользователям.
-        let saved = try? await getJSON("/users/\(uid)/likes/playlists", as: [SavedPlaylist].self)
-        var seen = Set<String>()
-        return (own + (saved ?? []).compactMap(\.playlist)).filter {
-            ($0.kind != nil || $0.playlistUuid != nil) && seen.insert($0.id).inserted
+    func savedPlaylists() async throws -> [YMPlaylist] {
+        let saved = try await getJSON("/users/\(uid)/likes/playlists", as: [SavedPlaylist].self)
+        return saved.compactMap(\.playlist)
+    }
+
+    func setFavorite(_ kind: FavoriteKind, id: String, on: Bool) async throws {
+        let action = on ? "add-multiple" : "remove"
+        let path = "/users/\(uid)/likes/\(kind.rawValue)s/\(action)"
+        guard let url = URL(string: API_BASE + path) else { throw YMError.badResponse(path) }
+        let data = try await request(url, method: "POST", form: [
+            URLQueryItem(name: "\(kind.rawValue)-ids", value: id)
+        ])
+        guard try JSONDecoder().decode(YMEnvelope<String>.self, from: data).result == "ok" else {
+            throw YMError.badResponse("Яндекс не подтвердил изменение избранного")
         }
     }
 
@@ -508,6 +541,12 @@ final class YMClient {
     func searchAlbums(_ text: String, page: Int) async throws -> (albums: [YMAlbum], more: Bool) {
         let matches = try await search(text, type: "album", page: page).albums
         return (matches?.results ?? [], matches?.hasMore(after: page) == true)
+    }
+
+    func searchPlaylists(_ text: String, page: Int) async throws -> (playlists: [YMPlaylist], more: Bool) {
+        let matches = try await search(text, type: "playlist", page: page).playlists
+        let items = (matches?.results ?? []).filter { $0.favoriteID != nil }
+        return (items, matches?.hasMore(after: page) == true)
     }
 
     func artists(query: String?, page: Int) async throws -> (artists: [YMArtist], more: Bool) {
@@ -742,6 +781,7 @@ final class PlayerModel: ObservableObject {
     enum Destination {
         case artist(YMArtist, TrackList)
         case album(TrackList)
+        case playlist(TrackList)
         case addToPlaylist(Track)
     }
     enum Phase {
@@ -777,6 +817,11 @@ final class PlayerModel: ObservableObject {
     @Published var destinations: [Destination] = []
     @Published private(set) var playlistRevision = 0
     @Published private(set) var addingTrack = false
+    @Published private(set) var savedArtists: [YMArtist]?
+    @Published private(set) var savedPlaylists: [YMPlaylist]?
+    @Published private(set) var favoriteErrors = Set<FavoriteKind>()
+    @Published private(set) var pendingFavorites = Set<String>()
+    private var loadingFavorites = Set<FavoriteKind>()
     private var lastSavedSecond = 0
 
     var onTick: (() -> Void)?   // AppDelegate обновляет тайтл в трее
@@ -823,6 +868,11 @@ final class PlayerModel: ObservableObject {
         savePlayback()
         destinations.removeAll()
         addingTrack = false
+        savedArtists = nil
+        savedPlaylists = nil
+        favoriteErrors.removeAll()
+        pendingFavorites.removeAll()
+        loadingFavorites.removeAll()
         stopItem()
         startingList = nil
         clearShuffle()
@@ -939,6 +989,70 @@ final class PlayerModel: ObservableObject {
         statusLine = state.ended ? "Конец списка" : ""
         loadArtwork(for: state.track)
         updateNowPlaying()
+    }
+
+    // MARK: Избранные исполнители и плейлисты
+
+    func loadFavorites(_ kind: FavoriteKind, refresh: Bool = false) {
+        let cached = kind == .artist ? savedArtists != nil : savedPlaylists != nil
+        guard let c = client, !cached || (refresh && pendingFavorites.isEmpty),
+              loadingFavorites.insert(kind).inserted else { return }
+        // При открытии вкладки учитываем изменения с других устройств.
+        // Пока загружается список, нельзя случайно поменять устаревшую отметку.
+        if cached {
+            if kind == .artist { savedArtists = nil } else { savedPlaylists = nil }
+        }
+        favoriteErrors.remove(kind)
+        Task {
+            defer { if client === c { loadingFavorites.remove(kind) } }
+            do {
+                switch kind {
+                case .artist:
+                    let result = try await c.artists(query: nil, page: 0)
+                    guard client === c else { return }
+                    var seen = Set<FlexID>()
+                    savedArtists = result.artists.filter { seen.insert($0.id).inserted }
+                case .playlist:
+                    let result = try await c.savedPlaylists()
+                    guard client === c else { return }
+                    savedPlaylists = result
+                }
+            } catch {
+                if client === c { favoriteErrors.insert(kind) }
+            }
+        }
+    }
+
+    func isFavorite(_ item: LibraryFavorite) -> Bool? {
+        switch item {
+        case .artist(let artist): return savedArtists?.contains { $0.id == artist.id }
+        case .playlist(let playlist): return savedPlaylists?.contains { $0.favoriteID == playlist.favoriteID }
+        }
+    }
+
+    func toggleFavorite(_ item: LibraryFavorite) {
+        guard let c = client, let id = item.id, let saved = isFavorite(item),
+              pendingFavorites.insert(id).inserted else { return }
+        Task {
+            defer { if client === c { pendingFavorites.remove(id) } }
+            do {
+                try await c.setFavorite(item.kind, id: id, on: !saved)
+                guard client === c else { return }
+                switch item {
+                case .artist(let artist):
+                    if saved { savedArtists?.removeAll { $0.id == artist.id } }
+                    else { savedArtists?.insert(artist, at: 0) }
+                case .playlist(let playlist):
+                    if saved { savedPlaylists?.removeAll { $0.favoriteID == id } }
+                    else { savedPlaylists?.insert(playlist, at: 0) }
+                }
+                statusLine = saved ? "Убрано из избранного" : "Добавлено в избранное"
+            } catch {
+                guard client === c else { return }
+                statusLine = "Не удалось изменить избранное. Попробуйте ещё раз."
+            }
+            onTick?()
+        }
     }
 
     // MARK: Действия с треком
@@ -1574,6 +1688,47 @@ struct HoverIcon: View {
 
 // MARK: - Коллекция и поиск в меню-баре
 
+struct FavoritesLoader: View {
+    @ObservedObject var model: PlayerModel
+    let kind: FavoriteKind
+
+    var body: some View {
+        if model.favoriteErrors.contains(kind) {
+            Button("Загрузить избранное ещё раз") { model.loadFavorites(kind) }
+                .font(.caption)
+        } else {
+            ProgressView().controlSize(.small).padding(5)
+                .onAppear { model.loadFavorites(kind) }
+        }
+    }
+}
+
+struct FavoriteButton: View {
+    @ObservedObject var model: PlayerModel
+    let item: LibraryFavorite
+
+    var body: some View {
+        if let id = item.id {
+            if model.pendingFavorites.contains(id) {
+                ProgressView().controlSize(.small).frame(width: 25, height: 25)
+            } else if let saved = model.isFavorite(item) {
+                let action = saved ? "Убрать из избранного" : "Добавить в избранное"
+                HoverIcon(symbol: saved ? "heart.fill" : "heart", size: 13,
+                          color: saved ? .pink : .white, help: action) {
+                    model.toggleFavorite(item)
+                }
+                .accessibilityLabel(action)
+            } else if model.favoriteErrors.contains(item.kind) {
+                HoverIcon(symbol: "arrow.clockwise", size: 13, help: "Загрузить избранное ещё раз") {
+                    model.loadFavorites(item.kind)
+                }
+            } else {
+                Color.clear.frame(width: 25, height: 25).onAppear { model.loadFavorites(item.kind) }
+            }
+        }
+    }
+}
+
 struct LibraryView: View {
     enum Tab: String, CaseIterable {
         case favorites = "Любимые"
@@ -1644,6 +1799,11 @@ struct LibraryView: View {
                 VStack(spacing: 6) {
                     HStack(spacing: 4) {
                         heading(list.title)
+                        if case .playlist(let playlist) = list.source {
+                            FavoriteButton(model: model, item: .playlist(playlist))
+                        } else if case .artist(let artist) = list.source {
+                            FavoriteButton(model: model, item: .artist(artist))
+                        }
                         HoverIcon(symbol: "chevron.up", size: 12, help: "Скрыть плейлист") { section = "" }
                     }
                     TrackRows(model: model, list: list, showingQueue: true).id(list.id)
@@ -1661,11 +1821,15 @@ struct LibraryView: View {
                                     self.selected = nil
                                 }
                                 heading(selected.title)
+                                if case .playlist(let playlist) = selected.source {
+                                    FavoriteButton(model: model, item: .playlist(playlist))
+                                }
                                 ListActions(model: model, list: selected)
                             }
                             songs(selected)
                         } else {
                             heading("Мои плейлисты")
+                                .onAppear { model.loadFavorites(.playlist, refresh: true) }
                             playlistRows
                         }
                     case .favorites:
@@ -1682,13 +1846,14 @@ struct LibraryView: View {
                             .id(artistTracks.id)
                         } else if tab == .artists {
                             heading("Мои исполнители")
-                            ArtistPicker(client: favorites.client, query: nil, select: openArtist)
+                            ArtistPicker(model: model, client: favorites.client, query: nil, select: openArtist)
+                                .onAppear { model.loadFavorites(.artist, refresh: true) }
                         } else {
                             searchField
                             if let results {
                                 TrackRows(model: model, list: results, openSearchArtist: openArtist).id(results.id)
                             } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                message("Введите имя исполнителя, название альбома или трека")
+                                message("Найдите исполнителя, альбом, плейлист или трек")
                             } else { spinner }
                         }
                     }
@@ -1717,11 +1882,14 @@ struct LibraryView: View {
         switch destination {
         case .artist(let artist, let list):
             ArtistDetail(model: model, artist: artist, allSongs: list, goBack: goBack).id(list.id)
-        case .album(let list):
+        case .album(let list), .playlist(let list):
             VStack(spacing: 6) {
                 HStack(spacing: 3) {
                     HoverIcon(symbol: "chevron.left", size: 12, help: "Назад", action: goBack)
                     heading(list.title)
+                    if case .playlist(let playlist) = list.source {
+                        FavoriteButton(model: model, item: .playlist(playlist))
+                    }
                     ListActions(model: model, list: list)
                 }
                 songs(list)
@@ -1773,34 +1941,47 @@ struct LibraryView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func combinedPlaylists(_ own: [YMPlaylist]) -> [YMPlaylist] {
+        var seen = Set<String>()
+        return (own + (model.savedPlaylists ?? [])).filter {
+            ($0.kind != nil || $0.playlistUuid != nil) && seen.insert($0.favoriteID ?? $0.id).inserted
+        }
+    }
+
     private var playlistRows: some View {
         Group {
-            if let playlists {
-                if playlists.isEmpty {
+            if let own = playlists {
+                let playlists = combinedPlaylists(own)
+                if model.savedPlaylists == nil {
+                    FavoritesLoader(model: model, kind: .playlist)
+                }
+                if playlists.isEmpty && model.savedPlaylists != nil {
                     message("Плейлистов пока нет")
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(playlists) { playlist in
-                                Button {
-                                    selected = TrackList(client: favorites.client, source: .playlist(playlist))
-                                } label: {
-                                    HStack(spacing: 9) {
-                                        Image(systemName: "music.note.list")
-                                            .foregroundStyle(waveGradient)
-                                            .frame(width: 28, height: 28)
-                                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                                        Text(playlist.name).lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        if let count = playlist.trackCount {
-                                            Text(String(count)).foregroundColor(.secondary).monospacedDigit()
+                                HStack(spacing: 3) {
+                                    Button {
+                                        selected = TrackList(client: favorites.client, source: .playlist(playlist))
+                                    } label: {
+                                        HStack(spacing: 9) {
+                                            Image(systemName: "music.note.list")
+                                                .foregroundStyle(waveGradient)
+                                                .frame(width: 28, height: 28)
+                                                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                                            Text(playlist.name).lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if let count = playlist.trackCount {
+                                                Text(String(count)).foregroundColor(.secondary).monospacedDigit()
+                                            }
                                         }
-                                        Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                                        .font(.system(size: 12, weight: .medium))
                                     }
-                                    .font(.system(size: 12, weight: .medium))
+                                    .buttonStyle(LibraryRowStyle())
+                                    .help(playlist.name)
+                                    FavoriteButton(model: model, item: .playlist(playlist))
                                 }
-                                .buttonStyle(LibraryRowStyle())
-                                .help(playlist.name)
                             }
                         }
                     }
@@ -1813,7 +1994,7 @@ struct LibraryView: View {
             } else {
                 spinner.task {
                     do {
-                        let items = try await favorites.client.playlists()
+                        let items = try await favorites.client.ownPlaylists()
                         if !Task.isCancelled { playlists = items }
                     } catch {
                         if !Task.isCancelled { playlistError = error.localizedDescription }
@@ -1826,7 +2007,7 @@ struct LibraryView: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-            TextField("Исполнитель, альбом или трек", text: $query)
+            TextField("Исполнитель, альбом, плейлист или трек", text: $query)
                 .textFieldStyle(.plain)
                 .focused($searching)
                 .onAppear { searching = true }
@@ -1943,6 +2124,9 @@ struct ArtistDetail: View {
                 Text(opened?.title ?? artist.name)
                     .font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if opened == nil || opened === allSongs {
+                    FavoriteButton(model: model, item: .artist(artist))
+                }
                 if let opened {
                     ListActions(model: model, list: opened)
                 } else {
@@ -2067,6 +2251,7 @@ private func searchHeading(_ title: String) -> some View {
 }
 
 struct ArtistPicker: View {
+    @ObservedObject var model: PlayerModel
     let client: YMClient
     let query: String?
     let select: (YMArtist) -> Void
@@ -2077,17 +2262,21 @@ struct ArtistPicker: View {
 
     var body: some View {
         if query == nil {
-            if artists.isEmpty && !more {
-                Text("В коллекции пока нет исполнителей")
-                    .font(.system(size: 12)).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(artists) { artist in row(artist) }
-                        nextPage
+            if let saved = model.savedArtists {
+                if saved.isEmpty {
+                    Text("В коллекции пока нет исполнителей")
+                        .font(.system(size: 12)).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(saved) { artist in row(artist) }
+                        }
                     }
                 }
+            } else {
+                FavoritesLoader(model: model, kind: .artist)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else if !artists.isEmpty || more {
             VStack(alignment: .leading, spacing: 3) {
@@ -2096,7 +2285,7 @@ struct ArtistPicker: View {
                     LazyHStack(spacing: 5) {
                         ForEach(artists) { artist in
                             row(artist)
-                                .frame(width: 145)
+                                .frame(width: 164)
                                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
                         }
                         nextPage
@@ -2108,23 +2297,23 @@ struct ArtistPicker: View {
     }
 
     private func row(_ artist: YMArtist) -> some View {
-        Button { select(artist) } label: {
-            HStack(spacing: 8) {
-                AsyncImage(url: artist.photoURL) { image in
-                    image.resizable().scaledToFill()
-                } placeholder: {
-                    Color.white.opacity(0.08).overlay(Image(systemName: "person.fill").foregroundStyle(waveGradient))
-                }
-                .frame(width: 28, height: 28).clipShape(Circle())
-                Text(artist.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                Spacer(minLength: 0)
-                if query == nil {
-                    Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+        HStack(spacing: 2) {
+            Button { select(artist) } label: {
+                HStack(spacing: 8) {
+                    AsyncImage(url: artist.photoURL) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.white.opacity(0.08).overlay(Image(systemName: "person.fill").foregroundStyle(waveGradient))
+                    }
+                    .frame(width: 28, height: 28).clipShape(Circle())
+                    Text(artist.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Spacer(minLength: 0)
                 }
             }
+            .buttonStyle(LibraryRowStyle())
+            .help("Треки · \(artist.name)")
+            FavoriteButton(model: model, item: .artist(artist))
         }
-        .buttonStyle(LibraryRowStyle())
-        .help("Треки · \(artist.name)")
     }
 
     @ViewBuilder private var nextPage: some View {
@@ -2214,6 +2403,78 @@ struct AlbumPicker: View {
             var known = Set(albums.map(\.id))
             let additions = result.albums.filter { known.insert($0.id).inserted }
             albums.append(contentsOf: additions)
+            more = result.more && !additions.isEmpty
+            page += 1
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+}
+
+struct PlaylistSearch: View {
+    @ObservedObject var model: PlayerModel
+    let client: YMClient
+    let query: String
+    @State private var playlists: [YMPlaylist] = []
+    @State private var page = 0
+    @State private var more = true
+    @State private var failure: String?
+
+    var body: some View {
+        if !playlists.isEmpty || more {
+            VStack(alignment: .leading, spacing: 3) {
+                searchHeading("Плейлисты")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 5) {
+                        ForEach(playlists) { playlist in
+                            row(playlist)
+                                .frame(width: 164)
+                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        if let failure {
+                            Button("Загрузить плейлисты ещё раз") { self.failure = nil }
+                                .font(.caption).help(failure)
+                        } else if more {
+                            ProgressView().controlSize(.small).padding(6)
+                                .task(id: page) { await loadPage() }
+                        }
+                    }
+                }
+                .frame(height: 37)
+            }
+        }
+    }
+
+    private func row(_ playlist: YMPlaylist) -> some View {
+        let owner = playlist.owner?.name ?? playlist.owner?.login
+        return HStack(spacing: 2) {
+            Button {
+                let list = TrackList(client: client, source: .playlist(playlist))
+                model.destinations.append(.playlist(list))
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "music.note.list").foregroundStyle(waveGradient)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(playlist.name).font(.system(size: 12, weight: .medium))
+                        if let owner { Text(owner).font(.system(size: 10)).foregroundColor(.secondary) }
+                    }
+                    .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+            }
+            .buttonStyle(LibraryRowStyle())
+            .help([playlist.name, owner].compactMap { $0 }.joined(separator: "\n"))
+            FavoriteButton(model: model, item: .playlist(playlist))
+        }
+    }
+
+    private func loadPage() async {
+        do {
+            let result = try await client.searchPlaylists(query, page: page)
+            guard !Task.isCancelled else { return }
+            var known = Set(playlists.map(\.id))
+            let additions = result.playlists.filter { known.insert($0.id).inserted }
+            playlists.append(contentsOf: additions)
             more = result.more && !additions.isEmpty
             page += 1
         } catch {
@@ -2314,9 +2575,10 @@ struct TrackRows: View {
             ScrollView {
                 LazyVStack(spacing: 2) {
                     if let openSearchArtist, case .search(let query) = list.source {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ArtistPicker(client: list.client, query: query, select: openSearchArtist)
+                        VStack(alignment: .leading, spacing: 3) {
+                            ArtistPicker(model: model, client: list.client, query: query, select: openSearchArtist)
                             AlbumPicker(client: list.client, query: query, select: model.openAlbum)
+                            PlaylistSearch(model: model, client: list.client, query: query)
                             searchHeading("Треки")
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3167,14 +3429,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: menu (правый клик)
 
+    private func trackPageItem(_ title: String, page: Any?) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: page == nil ? nil : #selector(menuOpenTrackPage(_:)),
+                              keyEquivalent: "")
+        item.target = self
+        // Пока открыто меню, плеер может перейти к другой песне.
+        item.representedObject = page
+        return item
+    }
+
     func showMenu() {
         closeAnchored()
         let menu = NSMenu()
         let waveTitle = model.current == nil || model.activeList != nil ? "▶ Запустить Мою волну" : "↻ Перезапустить волну"
         menu.addItem(withTitle: waveTitle, action: #selector(menuWave), keyEquivalent: "").target = self
-        if model.current != nil {
+        if let track = model.current {
             menu.addItem(withTitle: "Открыть в браузере",
                          action: #selector(menuOpenInBrowser), keyEquivalent: "").target = self
+            if track.performers.count > 1 {
+                let item = menu.addItem(withTitle: "Открыть исполнителя", action: nil, keyEquivalent: "")
+                let artists = NSMenu(title: item.title)
+                for artist in track.performers {
+                    artists.addItem(trackPageItem(artist.name, page: artist))
+                }
+                item.submenu = artists
+            } else {
+                menu.addItem(trackPageItem("Открыть исполнителя", page: track.performers.first))
+            }
+            menu.addItem(trackPageItem("Открыть альбом", page: track.linkedAlbum))
             if model.isTrackStation {
                 menu.addItem(withTitle: "Сбросить фильтр — вернуть Мою волну",
                              action: #selector(menuResetStation), keyEquivalent: "").target = self
@@ -3224,6 +3506,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func menuToggleAutoplay() { model.autoplaySimilar.toggle() }
     @objc func menuTrackStation() { model.startWaveFromCurrent() }
     @objc func menuOpenInBrowser() { model.openInBrowser() }
+    @objc func menuOpenTrackPage(_ sender: NSMenuItem) {
+        switch sender.representedObject {
+        case let artist as YMArtist: model.openArtist(artist)
+        case let album as YMAlbum: model.openAlbum(album)
+        default: return
+        }
+        // Показываем плеер после закрытия системного меню.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.isPinned { self.panel?.orderFrontRegardless() }
+            else if self.anchored == nil { self.toggleAnchored() }
+        }
+    }
     @objc func menuResetStation() { model.resetToMyWave() }
     @objc func menuCheckUpdates() { checkForUpdates(interactive: true) }
     @objc func menuInstallUpdate() { if let rel = pendingRelease { offerUpdate(rel) } }
