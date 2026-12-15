@@ -15,7 +15,7 @@ Click the menu bar icon and choose a tab below the playback controls. Click the 
 - **Любимые** loads your liked tracks in library order, one batch at a time.
 - **Исполнители** lists your favorite artists. Choose **Слушать все песни** to play all songs or **Все треки** to browse. Albums appear newest first. Click ▶ to play an album or click its cover to browse the track list.
 - **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
-- **Поиск** searches for artists and tracks together. Scroll horizontally through the artists. The arrow next to an artist’s name takes you back to the same search.
+- **Поиск** finds artists, albums and tracks in one search. Scroll the artist and album rows horizontally. Click an album to browse its tracks or use the back arrow to return to the same search.
 
 Shuffle in a list header starts playback with a random track. Shuffle next to the like and dislike buttons changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
 
@@ -37,7 +37,13 @@ Starting with 0.9.0, the app restores the track, position, queue and shuffle ord
 
 Each account has a separate local file in `~/Library/Application Support/io.github.westakofgit.mywavebar/`. It stores track and queue metadata, including the query when playing search results. The app also saves playback position in preferences. The queue file excludes the OAuth token, temporary audio URLs and audio files.
 
-Playback continues in order when you close the menu or browse another tab. The player stops at the end of the list. To resume recommendations, right-click the menu bar icon and choose **Запустить Мою волну**.
+## What plays next
+
+- Select a track directly in search results to start a radio station based on that song after it ends. Songs queued with **Играть следующим** play before radio starts.
+- Open an album, even from search, and select track three to hear track four next. Albums, playlists, favorites and artist track lists play to the end before radio starts from the final song.
+- Shuffle plays through the shuffled queue first, including in search. Closing the menu or switching tabs keeps playback going.
+
+To turn off autoplay, right-click the menu bar icon and uncheck **Включать похожие треки**. Search will continue with the next result and playback will stop at the end of a list. The app remembers your choice.
 
 ## Controls
 
@@ -82,7 +88,7 @@ Lookup order: `$YANDEX_MUSIC_TOKEN` → `~/.config/ymdl/token` → `~/.secrets/y
 
 ## How it works
 
-The player uses Swift and AVPlayer. My Wave gets its queue from the Rotor API. Library playback and search use the unofficial Yandex Music API and keep the order of the selected list.
+The player uses Swift and AVPlayer. My Wave and track radio get recommendations from the Rotor API. Library playback and search use the unofficial Yandex Music API.
 
 ## Disclaimer
 

@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.9.0"
+let APP_VERSION = "0.10.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -71,7 +71,7 @@ struct FlexID: Codable, Hashable {
 
 struct YMEnvelope<T: Decodable>: Decodable { let result: T }
 
-struct APIArtist: Decodable { let id: FlexID?; let name: String? }
+struct APIArtist: Codable { let id: FlexID?; let name: String? }
 
 struct YMArtist: Codable, Identifiable {
     struct Cover: Codable { let uri: String? }
@@ -113,6 +113,7 @@ struct YMAlbum: Codable, Identifiable {
     let releaseDate: String?
     let year: Int?
     let trackCount: Int?
+    var artists: [APIArtist]? = nil
 
     var name: String {
         guard let version, !version.isEmpty else { return title }
@@ -233,6 +234,7 @@ struct MusicSearch: Decodable {
     }
     let tracks: Matches<APITrack>?
     let artists: Matches<ArtistEntry>?
+    let albums: Matches<YMAlbum>?
 }
 
 // MARK: - Track (доменная модель)
@@ -247,6 +249,7 @@ struct Track: Identifiable, Equatable, Codable {
     let coverUri: String?
     let albumId: String?
     var queuedInRadio = false
+    var requestedNext: Bool?
 
     static func == (a: Track, b: Track) -> Bool { a.id == b.id }
 
@@ -356,6 +359,18 @@ final class YMClient {
         var path = "/rotor/station/\(station)/tracks?settings2=true"
         if let t = trackId { path += "&queue=\(t)" }
         return try await getJSON(path, as: RotorTracksResult.self)
+    }
+
+    func relatedTracks(after seed: String) async throws -> RotorTracksResult {
+        // Если у новой станции ещё нет очереди, запрашиваем её первую порцию без курсора.
+        for cursor in [Optional(seed), nil] {
+            try Task.checkCancellation()
+            guard let result = try? await waveTracks(station: "track:\(seed)", queueAfter: cursor) else { continue }
+            var seen: Set<String> = [seed]
+            let songs = result.sequence.filter { $0.track.available != false && seen.insert($0.track.id.value).inserted }
+            if !songs.isEmpty { return RotorTracksResult(batchId: result.batchId, sequence: songs) }
+        }
+        throw YMError.badResponse("нет похожих треков")
     }
 
     /// Фидбек ротору — важен, чтобы волна адаптировалась. Ошибки глотаем.
@@ -488,6 +503,11 @@ final class YMClient {
         let matches = try await search(text, type: "track", page: page).tracks
         let items = matches?.results ?? []
         return (items.filter { $0.available != false }.map(Track.init(api:)), matches?.hasMore(after: page) == true)
+    }
+
+    func searchAlbums(_ text: String, page: Int) async throws -> (albums: [YMAlbum], more: Bool) {
+        let matches = try await search(text, type: "album", page: page).albums
+        return (matches?.results ?? [], matches?.hasMore(after: page) == true)
     }
 
     func artists(query: String?, page: Int) async throws -> (artists: [YMArtist], more: Bool) {
@@ -624,11 +644,13 @@ final class TrackList: ObservableObject, Identifiable {
                 copy.tracks.append(track)
             }
             indices.insert(slot, at: next)
+            copy.tracks[slot].requestedNext = true
             order = indices
         } else {
             let next = index + 1
             if let found = tracks[next...].firstIndex(of: track) { copy.tracks.remove(at: found) }
             copy.tracks.insert(track, at: next)
+            copy.tracks[next].requestedNext = true
         }
         if copy.tracks.count > tracks.count,
            let duplicate = copy.entries?.firstIndex(where: { $0.trackID == track.id }) {
@@ -742,6 +764,9 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var listIndex = 0
     @Published private(set) var startingList: TrackList?
     @Published private(set) var shuffledOrder: [Int]?
+    @Published var autoplaySimilar = UserDefaults.standard.object(forKey: "autoplaySimilar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoplaySimilar, forKey: "autoplaySimilar") }
+    }
     private var shuffleUpdates: AnyCancellable?
     private var shuffleThrough = 0
     @Published var station: String = DEFAULT_STATION
@@ -1058,8 +1083,27 @@ final class PlayerModel: ObservableObject {
         play(track: list.tracks[index])
     }
 
+    /// В поиске слушаем выбранный трек и ручную очередь. При перемешивании играем весь список.
+    func searchRadio(_ list: TrackList) -> Bool {
+        guard autoplaySimilar, shuffledOrder == nil, case .search = list.source else { return false }
+        return true
+    }
+
+    func searchQueue(_ list: TrackList) -> Range<Int> {
+        guard list.tracks.indices.contains(listIndex) else { return 0..<0 }
+        var end = listIndex + 1
+        while end < list.tracks.count && list.tracks[end].requestedNext == true { end += 1 }
+        return listIndex..<end
+    }
+
+    private func nextIndex(in list: TrackList) -> Int? {
+        guard let index = adjacentIndex(1, in: list) else { return nil }
+        if searchRadio(list) && list.tracks[index].requestedNext != true { return nil }
+        return index
+    }
+
     private func advanceList(_ list: TrackList) {
-        if let nextIndex = adjacentIndex(1, in: list) {
+        if let nextIndex = nextIndex(in: list) {
             playList(list, from: nextIndex)
             return
         }
@@ -1067,29 +1111,54 @@ final class PlayerModel: ObservableObject {
         phase = .loading
         let ticket = itemID
         Task {
-            if list.more { await list.loadMore() }
+            if list.more && !searchRadio(list) { await list.loadMore() }
             // За время загрузки пользователь мог поставить другой трек следующим.
             guard itemID == ticket, let playback = activeList else { return }
-            if let nextIndex = adjacentIndex(1, in: playback) {
+            if let nextIndex = nextIndex(in: playback) {
                 playList(playback, from: nextIndex)
-            } else {
-                elapsed = 0
-                phase = .idle
-                statusLine = playback.failure ?? "Конец списка"
-                savePlayback()
-                updateNowPlaying()
-                onTick?()
+                return
             }
+            let finished = searchRadio(playback) || (!playback.more && playback.failure == nil)
+            var message = playback.failure ?? "Конец списка"
+            if autoplaySimilar, finished, let seed = current, let c = client {
+                statusLine = "Подбираю похожие треки…"
+                let radio = "track:\(seed.id)"
+                let recommendations = try? await c.relatedTracks(after: seed.id)
+                guard itemID == ticket, let latest = activeList else { return }
+                // Пока Яндекс подбирал песни, пользователь мог изменить очередь или режим.
+                if nextIndex(in: latest) != nil || (!searchRadio(latest) && latest.more) {
+                    advanceList(latest)
+                    return
+                }
+                if autoplaySimilar {
+                    if let recommendations {
+                        startWave(station: radio, seed: seed.title, prepared: recommendations)
+                        return
+                    }
+                    message = "Не удалось подобрать похожие треки"
+                }
+            }
+            elapsed = 0
+            phase = .idle
+            statusLine = message
+            savePlayback()
+            updateNowPlaying()
+            onTick?()
         }
     }
 
     /// Запуск станции: по умолчанию «Моя волна», либо волна по треку ("track:<id>").
-    func startWave(station newStation: String = DEFAULT_STATION, seed: String? = nil) {
+    func startWave(station newStation: String = DEFAULT_STATION, seed: String? = nil,
+                   prepared: RotorTracksResult? = nil) {
         guard let c = client, favorites != nil else { return }
         startingList = nil
         clearShuffle()
         stopItem()
         if activeList != nil {
+            if prepared != nil, var previous = current {
+                previous.queuedInRadio = true
+                history = [previous]
+            }
             activeList = nil
             current = nil
             artwork = nil
@@ -1105,7 +1174,9 @@ final class PlayerModel: ObservableObject {
         statusLine = newStation == DEFAULT_STATION ? "Запускаю Мою волну…" : "Запускаю волну по треку…"
         Task {
             do {
-                let res = try await c.waveTracks(station: newStation, queueAfter: nil)
+                let res: RotorTracksResult
+                if let prepared { res = prepared }
+                else { res = try await c.waveTracks(station: newStation, queueAfter: nil) }
                 guard waveID == ticket else { return }
                 batchId = res.batchId
                 queue = res.sequence.map { Track(api: $0.track) }
@@ -1113,7 +1184,7 @@ final class PlayerModel: ObservableObject {
                 guard !queue.isEmpty else { throw YMError.badResponse("волна вернула пустую очередь") }
                 if !waveStarted {
                     waveStarted = true
-                    await c.feedback(station: newStation, type: "radioStarted", batchId: batchId)
+                    await c.feedback(station: newStation, type: "radioStarted", batchId: res.batchId)
                     guard waveID == ticket else { return }
                 }
                 statusLine = ""
@@ -1614,12 +1685,10 @@ struct LibraryView: View {
                             ArtistPicker(client: favorites.client, query: nil, select: openArtist)
                         } else {
                             searchField
-                            if let results, case .search(let text) = results.source {
-                                // Оба списка грузятся параллельно, каждый со своей пагинацией.
-                                ArtistPicker(client: favorites.client, query: text, select: openArtist).id(results.id)
-                                songs(results)
+                            if let results {
+                                TrackRows(model: model, list: results, openSearchArtist: openArtist).id(results.id)
                             } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                message("Введите название трека или имя исполнителя")
+                                message("Введите имя исполнителя, название альбома или трека")
                             } else { spinner }
                         }
                     }
@@ -1757,7 +1826,7 @@ struct LibraryView: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-            TextField("Трек или исполнитель", text: $query)
+            TextField("Исполнитель, альбом или трек", text: $query)
                 .textFieldStyle(.plain)
                 .focused($searching)
                 .onAppear { searching = true }
@@ -1992,6 +2061,11 @@ struct ArtistDetail: View {
     }
 }
 
+private func searchHeading(_ title: String) -> some View {
+    Text(title).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary)
+        .padding(.leading, 6)
+}
+
 struct ArtistPicker: View {
     let client: YMClient
     let query: String?
@@ -2017,7 +2091,7 @@ struct ArtistPicker: View {
             }
         } else if !artists.isEmpty || more {
             VStack(alignment: .leading, spacing: 3) {
-                sectionTitle("Исполнители")
+                searchHeading("Исполнители")
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 5) {
                         ForEach(artists) { artist in
@@ -2029,14 +2103,8 @@ struct ArtistPicker: View {
                     }
                 }
                 .frame(height: 38)
-                sectionTitle("Треки")
             }
         }
-    }
-
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary)
-            .padding(.leading, 6)
     }
 
     private func row(_ artist: YMArtist) -> some View {
@@ -2078,6 +2146,78 @@ struct ArtistPicker: View {
                         if !Task.isCancelled { failure = error.localizedDescription }
                     }
                 }
+        }
+    }
+}
+
+struct AlbumPicker: View {
+    let client: YMClient
+    let query: String
+    let select: (YMAlbum) -> Void
+    @State private var albums: [YMAlbum] = []
+    @State private var page = 0
+    @State private var more = true
+    @State private var failure: String?
+
+    var body: some View {
+        if !albums.isEmpty || more {
+            VStack(alignment: .leading, spacing: 3) {
+                searchHeading("Альбомы")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 5) {
+                        ForEach(albums) { album in
+                            row(album)
+                                .frame(width: 150)
+                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        if let failure {
+                            Button("Загрузить альбомы ещё раз") { self.failure = nil }
+                                .font(.caption).help(failure)
+                        } else if more {
+                            ProgressView().controlSize(.small).padding(6)
+                                .task(id: page) { await loadPage() }
+                        }
+                    }
+                }
+                .frame(height: 40)
+            }
+        }
+    }
+
+    private func row(_ album: YMAlbum) -> some View {
+        let artists = (album.artists ?? []).compactMap(\.name).joined(separator: ", ")
+        let detail = [artists, String(album.dateKey.prefix(4))].filter { !$0.isEmpty }.joined(separator: " · ")
+        return Button { select(album) } label: {
+            HStack(spacing: 7) {
+                AsyncImage(url: album.coverURL) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Color.white.opacity(0.08).overlay(Image(systemName: "opticaldisc"))
+                }
+                .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 5))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(album.name).font(.system(size: 12, weight: .medium))
+                    if !detail.isEmpty { Text(detail).font(.system(size: 10)).foregroundColor(.secondary) }
+                }
+                .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }
+        .buttonStyle(LibraryRowStyle())
+        .help(detail.isEmpty ? album.name : "\(album.name)\n\(detail)")
+    }
+
+    private func loadPage() async {
+        do {
+            let result = try await client.searchAlbums(query, page: page)
+            guard !Task.isCancelled else { return }
+            var known = Set(albums.map(\.id))
+            let additions = result.albums.filter { known.insert($0.id).inserted }
+            albums.append(contentsOf: additions)
+            more = result.more && !additions.isEmpty
+            page += 1
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 }
@@ -2163,28 +2303,45 @@ struct TrackRows: View {
     @ObservedObject var model: PlayerModel
     @ObservedObject var list: TrackList
     var showingQueue = false
+    var openSearchArtist: ((YMArtist) -> Void)? = nil
+
+    private var showingSearchQueue: Bool {
+        showingQueue && model.activeList === list && model.searchRadio(list)
+    }
 
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 2) {
+                    if let openSearchArtist, case .search(let query) = list.source {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ArtistPicker(client: list.client, query: query, select: openSearchArtist)
+                            AlbumPicker(client: list.client, query: query, select: model.openAlbum)
+                            searchHeading("Треки")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if showingQueue, model.activeList === list, let order = model.shuffledOrder {
                         ForEach(order, id: \.self) { index in
                             row(list.tracks[index], index: index)
                         }
                     } else {
-                        ForEach(list.tracks.indices, id: \.self) { index in
+                        ForEach(showingSearchQueue ? model.searchQueue(list) : list.tracks.indices, id: \.self) { index in
                             row(list.tracks[index], index: index)
                         }
                     }
-                    if let failure = list.failure {
+                    if showingSearchQueue {
+                        Label("Дальше — похожие треки", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.caption).foregroundColor(.secondary).padding(.top, 8)
+                    } else if let failure = list.failure {
                         Text(failure).font(.caption).foregroundColor(.secondary).lineLimit(3)
                         Button("Повторить") { Task { await list.loadMore() } }
                     } else if list.more {
                         ProgressView().controlSize(.small).padding(10)
                             .task(id: list.tracks.count) { await list.loadMore() }
                     } else if list.tracks.isEmpty {
-                        Text(emptyText).font(.system(size: 12)).foregroundColor(.secondary).padding(.top, 80)
+                        Text(emptyText).font(.system(size: 12)).foregroundColor(.secondary)
+                            .padding(.top, openSearchArtist == nil ? 80 : 12)
                     }
                 }
             }
@@ -2193,6 +2350,9 @@ struct TrackRows: View {
                 if showingQueue { reader.scrollTo(index) }
             }
             .onChange(of: model.shuffledOrder != nil) { _ in
+                if showingQueue { reader.scrollTo(model.listIndex, anchor: .center) }
+            }
+            .onChange(of: showingSearchQueue) { _ in
                 if showingQueue { reader.scrollTo(model.listIndex, anchor: .center) }
             }
         }
@@ -3023,6 +3183,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              action: #selector(menuTrackStation), keyEquivalent: "").target = self
             }
         }
+        let autoplay = NSMenuItem(title: "Включать похожие треки",
+                                  action: #selector(menuToggleAutoplay), keyEquivalent: "")
+        autoplay.target = self
+        autoplay.state = model.autoplaySimilar ? .on : .off
+        menu.addItem(autoplay)
         menu.addItem(withTitle: isPinned ? "Прикрепить обратно в меню-бар" : "Открепить в плавающий виджет",
                      action: #selector(menuPin), keyEquivalent: "").target = self
         let compactItem = NSMenuItem(title: "Показывать трек в меню-баре",
@@ -3056,6 +3221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func menuWave() { model.startWave(station: model.station, seed: model.seedTitle) }
+    @objc func menuToggleAutoplay() { model.autoplaySimilar.toggle() }
     @objc func menuTrackStation() { model.startWaveFromCurrent() }
     @objc func menuOpenInBrowser() { model.openInBrowser() }
     @objc func menuResetStation() { model.resetToMyWave() }
