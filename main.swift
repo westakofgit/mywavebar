@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.8.0"
+let APP_VERSION = "0.9.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -53,8 +53,15 @@ enum TokenStore {
 // MARK: - API models
 
 /// id у Яндекса приходит то числом, то строкой — нормализуем в String.
-struct FlexID: Decodable, Hashable {
+struct FlexID: Codable, Hashable {
     let value: String
+    init(value: String) { self.value = value }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(value)
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let i = try? c.decode(Int.self) { value = String(i) }
@@ -64,10 +71,10 @@ struct FlexID: Decodable, Hashable {
 
 struct YMEnvelope<T: Decodable>: Decodable { let result: T }
 
-struct APIArtist: Decodable { let name: String? }
+struct APIArtist: Decodable { let id: FlexID?; let name: String? }
 
-struct YMArtist: Decodable, Identifiable {
-    struct Cover: Decodable { let uri: String? }
+struct YMArtist: Codable, Identifiable {
+    struct Cover: Codable { let uri: String? }
     let id: FlexID
     let name: String
     let cover: Cover?
@@ -98,7 +105,7 @@ struct ArtistTracks: Decodable {
     let pager: Pager?
 }
 
-struct YMAlbum: Decodable, Identifiable {
+struct YMAlbum: Codable, Identifiable {
     let id: FlexID
     let title: String
     let version: String?
@@ -192,8 +199,8 @@ struct LikesResult: Decodable {
     let library: Library?
 }
 
-struct YMPlaylist: Decodable, Identifiable, Hashable {
-    struct Owner: Decodable, Hashable { let uid: FlexID? }
+struct YMPlaylist: Codable, Identifiable, Hashable {
+    struct Owner: Codable, Hashable { let uid: FlexID? }
     let owner: Owner?
     let uid: FlexID?
     let kind: FlexID?
@@ -207,7 +214,11 @@ struct YMPlaylist: Decodable, Identifiable, Hashable {
 }
 
 struct SavedPlaylist: Decodable { let playlist: YMPlaylist? }
-struct PlaylistContents: Decodable { let tracks: [TrackReference]? }
+struct PlaylistContents: Decodable {
+    let tracks: [TrackReference]?
+    let trackCount: Int?
+    let revision: Int?
+}
 
 struct MusicSearch: Decodable {
     struct Matches<Item: Decodable>: Decodable {
@@ -226,14 +237,16 @@ struct MusicSearch: Decodable {
 
 // MARK: - Track (доменная модель)
 
-struct Track: Identifiable, Equatable {
+struct Track: Identifiable, Equatable, Codable {
     let id: String
     let title: String
     let artist: String
+    let performers: [YMArtist]
     let album: String
     let durationSec: Double
     let coverUri: String?
     let albumId: String?
+    var queuedInRadio = false
 
     static func == (a: Track, b: Track) -> Bool { a.id == b.id }
 
@@ -245,10 +258,20 @@ struct Track: Identifiable, Equatable {
         id = t.id.value
         title = t.title ?? "Без названия"
         artist = (t.artists ?? []).compactMap { $0.name }.joined(separator: ", ")
+        performers = (t.artists ?? []).compactMap {
+            guard let id = $0.id, let name = $0.name, !name.isEmpty else { return nil }
+            return YMArtist(id: id, name: name, cover: nil, ogImage: nil)
+        }
         album = albumInfo?.name ?? t.albums?.first?.title ?? ""
         durationSec = Double(t.durationMs ?? 0) / 1000.0
         coverUri = t.coverUri ?? albumInfo?.coverUri
         albumId = albumInfo?.id.value ?? t.albums?.first?.id?.value
+    }
+
+    var linkedAlbum: YMAlbum? {
+        guard let albumId else { return nil }
+        return YMAlbum(id: FlexID(value: albumId), title: album.isEmpty ? title : album,
+                       version: nil, coverUri: coverUri, releaseDate: nil, year: nil, trackCount: nil)
     }
 
     /// Страница трека на music.yandex.ru («полнобраузерный режим»).
@@ -287,7 +310,8 @@ final class YMClient {
 
     init(token: String) { self.token = token }
 
-    private func request(_ url: URL, method: String = "GET", jsonBody: [String: Any]? = nil) async throws -> Data {
+    private func request(_ url: URL, method: String = "GET", jsonBody: [String: Any]? = nil,
+                         form: [URLQueryItem]? = nil) async throws -> Data {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.httpMethod = method
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
@@ -296,6 +320,11 @@ final class YMClient {
         if let body = jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        } else if let form {
+            var fields = URLComponents()
+            fields.queryItems = form
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.httpBody = fields.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -370,8 +399,12 @@ final class YMClient {
         return res.library?.tracks ?? []
     }
 
+    func ownPlaylists() async throws -> [YMPlaylist] {
+        try await getJSON("/users/\(uid)/playlists/list", as: [YMPlaylist].self)
+    }
+
     func playlists() async throws -> [YMPlaylist] {
-        let own = try await getJSON("/users/\(uid)/playlists/list", as: [YMPlaylist].self)
+        let own = try await ownPlaylists()
         // Сохранённые плейлисты могут принадлежать другим пользователям.
         let saved = try? await getJSON("/users/\(uid)/likes/playlists", as: [SavedPlaylist].self)
         var seen = Set<String>()
@@ -391,6 +424,40 @@ final class YMClient {
         }
         let result = try await getJSON(path, as: PlaylistContents.self)
         return result.tracks ?? []
+    }
+
+    func canEdit(_ playlist: YMPlaylist) -> Bool {
+        guard let kind = playlist.kind?.value, Int(kind) != nil, kind != "3" else { return false }
+        return playlist.ownerID == nil || playlist.ownerID == String(uid)
+    }
+
+    /// Используем актуальную ревизию, чтобы не перезаписывать изменения с других устройств.
+    func add(_ track: Track, to playlist: YMPlaylist) async throws -> Bool {
+        guard canEdit(playlist), let kind = playlist.kind?.value, let albumID = track.albumId else {
+            throw YMError.badResponse("плейлист или альбом недоступен")
+        }
+        let path = "/users/\(uid)/playlists/\(kind)"
+        let contents = try await getJSON(path, as: PlaylistContents.self)
+        if contents.tracks?.contains(where: { $0.trackID == track.id }) == true { return false }
+        guard let revision = contents.revision, let url = URL(string: API_BASE + path + "/change") else {
+            throw YMError.badResponse("не удалось получить версию плейлиста")
+        }
+        let insertion: [String: Any] = [
+            "op": "insert", "at": contents.trackCount ?? contents.tracks?.count ?? 0,
+            "tracks": [["id": track.id, "albumId": albumID]]
+        ]
+        let diff = try JSONSerialization.data(withJSONObject: [insertion])
+        try Task.checkCancellation()
+        let data = try await request(url, method: "POST", form: [
+            URLQueryItem(name: "kind", value: kind),
+            URLQueryItem(name: "revision", value: String(revision)),
+            URLQueryItem(name: "diff", value: String(decoding: diff, as: UTF8.self))
+        ])
+        let result = try JSONDecoder().decode(YMEnvelope<PlaylistContents>.self, from: data).result
+        guard (result.revision ?? 0) > revision || result.tracks?.contains(where: { $0.trackID == track.id }) == true else {
+            throw YMError.badResponse("Яндекс не подтвердил добавление")
+        }
+        return true
     }
 
     /// Яндекс может вернуть только ID, а /tracks — другой порядок или пропуски.
@@ -485,12 +552,22 @@ final class YMClient {
 /// Плеер удерживает выбранный список, даже когда попап закрыт или открыт другой раздел.
 @MainActor
 final class TrackList: ObservableObject, Identifiable {
-    enum Source {
+    enum Source: Codable {
         case favorites
         case playlist(YMPlaylist)
         case artist(YMArtist)
         case album(YMAlbum)
         case search(String)
+        case queue
+    }
+
+    struct Snapshot: Codable {
+        let source: Source
+        let tracks: [Track]
+        let remainingIDs: [String]?
+        let page: Int
+        let more: Bool
+        let edited: Bool
     }
 
     let client: YMClient
@@ -501,11 +578,63 @@ final class TrackList: ObservableObject, Identifiable {
     private var entries: ArraySlice<TrackReference>?
     private var page = 0
     private var request: Task<Void, Never>?
+    private(set) var edited = false
 
     init(client: YMClient, source: Source, entries: [TrackReference]? = nil) {
         self.client = client
         self.source = source
         self.entries = entries.map { $0[...] }
+    }
+
+    var snapshot: Snapshot {
+        Snapshot(source: source, tracks: tracks, remainingIDs: entries?.compactMap(\.trackID),
+                 page: page, more: more, edited: edited)
+    }
+
+    convenience init(client: YMClient, snapshot: Snapshot) {
+        self.init(client: client, source: snapshot.source,
+                  entries: snapshot.remainingIDs?.map { TrackReference(id: FlexID(value: $0), track: nil) })
+        tracks = snapshot.tracks
+        page = snapshot.page
+        more = snapshot.more
+        edited = snapshot.edited
+    }
+
+    convenience init(client: YMClient, first track: Track) {
+        self.init(client: client, source: .queue)
+        tracks = [track]
+        more = false
+    }
+
+    /// Очередь отделяется от исходной подборки при первом ручном изменении.
+    func insertingNext(_ track: Track, after index: Int, order: inout [Int]?) -> TrackList {
+        let copy = TrackList(client: client, source: source)
+        copy.edited = true
+        copy.page = page
+        copy.more = more
+        copy.entries = entries
+        copy.tracks = tracks
+        if var indices = order, let current = indices.firstIndex(of: index) {
+            let next = current + 1
+            let slot: Int
+            if let found = indices[next...].firstIndex(where: { tracks[$0].id == track.id }) {
+                slot = indices.remove(at: found)
+            } else {
+                slot = copy.tracks.count
+                copy.tracks.append(track)
+            }
+            indices.insert(slot, at: next)
+            order = indices
+        } else {
+            let next = index + 1
+            if let found = tracks[next...].firstIndex(of: track) { copy.tracks.remove(at: found) }
+            copy.tracks.insert(track, at: next)
+        }
+        if copy.tracks.count > tracks.count,
+           let duplicate = copy.entries?.firstIndex(where: { $0.trackID == track.id }) {
+            copy.entries?.remove(at: duplicate)
+        }
+        return copy
     }
 
     var title: String {
@@ -515,6 +644,7 @@ final class TrackList: ObservableObject, Identifiable {
         case .artist(let artist): return artist.name
         case .album(let album): return album.name
         case .search(let query): return "Поиск · \(query)"
+        case .queue: return "Очередь"
         }
     }
 
@@ -541,6 +671,8 @@ final class TrackList: ObservableObject, Identifiable {
                         page += 1
                     case .album(let album):
                         tracks = try await client.albumTracks(album)
+                        more = false
+                    case .queue:
                         more = false
                     case .favorites, .playlist:
                         if entries == nil {
@@ -569,8 +701,27 @@ final class TrackList: ObservableObject, Identifiable {
 
 // MARK: - Player model
 
+private struct PlaybackSnapshot: Codable {
+    let track: Track
+    let elapsed: Double
+    let ended: Bool
+    let list: TrackList.Snapshot?
+    let index: Int
+    let shuffledOrder: [Int]?
+    let shuffleThrough: Int
+    let station: String
+    let seed: String?
+    let queue: [Track]
+    let history: [Track]
+}
+
 @MainActor
 final class PlayerModel: ObservableObject {
+    enum Destination {
+        case artist(YMArtist, TrackList)
+        case album(TrackList)
+        case addToPlaylist(Track)
+    }
     enum Phase {
         case needToken
         case idle          // токен ок, волна не запущена
@@ -598,6 +749,10 @@ final class PlayerModel: ObservableObject {
     @Published var volume: Float = UserDefaults.standard.object(forKey: "volume") as? Float ?? 0.8
     @Published var statusLine: String = ""
     @Published var isScrubbing = false
+    @Published var destinations: [Destination] = []
+    @Published private(set) var playlistRevision = 0
+    @Published private(set) var addingTrack = false
+    private var lastSavedSecond = 0
 
     var onTick: (() -> Void)?   // AppDelegate обновляет тайтл в трее
 
@@ -640,6 +795,9 @@ final class PlayerModel: ObservableObject {
     }
 
     func resetToken() {
+        savePlayback()
+        destinations.removeAll()
+        addingTrack = false
         stopItem()
         startingList = nil
         clearShuffle()
@@ -684,6 +842,7 @@ final class PlayerModel: ObservableObject {
                 dislikedIds = Set((disliked ?? []).compactMap(\.trackID))
                 favorites = TrackList(client: c, source: .favorites, entries: liked)
                 phase = .idle
+                restorePlayback(for: c)
             } catch {
                 guard client === c else { return }
                 client = nil
@@ -692,6 +851,131 @@ final class PlayerModel: ObservableObject {
             }
             onTick?()
         }
+    }
+
+    // MARK: Локальная позиция и очередь
+
+    private func playbackFile(_ uid: Int) throws -> URL {
+        let fm = FileManager.default
+        let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                              appropriateFor: nil, create: true)
+        let dir = base.appendingPathComponent("io.github.westakofgit.mywavebar", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir.appendingPathComponent("playback-\(uid).json")
+    }
+
+    private func savePosition(_ uid: Int, _ track: Track) {
+        lastSavedSecond = Int(elapsed)
+        UserDefaults.standard.set(["id": track.id, "seconds": elapsed], forKey: "position.\(uid)")
+    }
+
+    func savePlayback() {
+        guard let c = client, c.uid != 0, let current, elapsed.isFinite else { return }
+        let ended: Bool
+        if case .idle = phase { ended = true } else { ended = false }
+        let state = PlaybackSnapshot(track: current, elapsed: elapsed, ended: ended,
+                                     list: activeList?.snapshot, index: listIndex,
+                                     shuffledOrder: shuffledOrder, shuffleThrough: shuffleThrough,
+                                     station: station, seed: seedTitle, queue: queue, history: history)
+        do {
+            let file = try playbackFile(c.uid)
+            try JSONEncoder().encode(state).write(to: file, options: .atomic)
+            savePosition(c.uid, current)
+        } catch {
+            statusLine = "Не удалось сохранить очередь на Mac"
+        }
+    }
+
+    private func restorePlayback(for c: YMClient) {
+        guard let file = try? playbackFile(c.uid), let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(PlaybackSnapshot.self, from: data) else { return }
+        if let saved = state.list {
+            guard saved.tracks.indices.contains(state.index), saved.tracks[state.index] == state.track else { return }
+            let list = TrackList(client: c, snapshot: saved)
+            activeList = list
+            listIndex = state.index
+            if let order = state.shuffledOrder, order.count == list.tracks.count,
+               Set(order) == Set(list.tracks.indices) {
+                installShuffle(order, for: list, through: state.shuffleThrough)
+            }
+        } else {
+            station = state.station
+            seedTitle = state.seed
+            queue = state.queue
+            history = state.history
+        }
+        current = state.track
+        let bookmark = UserDefaults.standard.dictionary(forKey: "position.\(c.uid)")
+        let seconds = bookmark?["id"] as? String == state.track.id ? bookmark?["seconds"] as? Double : nil
+        let offset = max(0, seconds ?? state.elapsed)
+        elapsed = state.track.durationSec > 0 ? min(offset, state.track.durationSec) : offset
+        lastSavedSecond = Int(elapsed)
+        phase = state.ended ? .idle : .paused
+        statusLine = state.ended ? "Конец списка" : ""
+        loadArtwork(for: state.track)
+        updateNowPlaying()
+    }
+
+    // MARK: Действия с треком
+
+    func openArtist(_ artist: YMArtist) {
+        guard let c = client else { return }
+        let list = TrackList(client: c, source: .artist(artist))
+        destinations.append(.artist(artist, list))
+    }
+
+    func openAlbum(_ album: YMAlbum) {
+        guard let c = client else { return }
+        if let list = activeList, !list.edited, case .album(let playing) = list.source, playing.id == album.id {
+            destinations.append(.album(list))
+        } else {
+            destinations.append(.album(TrackList(client: c, source: .album(album))))
+        }
+    }
+
+    func addTrack(_ track: Track, to playlist: YMPlaylist) {
+        guard let c = client, !addingTrack else { return }
+        addingTrack = true
+        Task {
+            do {
+                let added = try await c.add(track, to: playlist)
+                guard client === c else { return }
+                statusLine = added ? "Добавлено в «\(playlist.name)»" : "Трек уже в «\(playlist.name)»"
+                if added { playlistRevision += 1 }
+                if case .addToPlaylist(let pending) = destinations.last, pending.id == track.id {
+                    destinations.removeLast()
+                }
+            } catch {
+                guard client === c else { return }
+                statusLine = "Не удалось добавить трек. Попробуйте ещё раз."
+            }
+            addingTrack = false
+            onTick?()
+        }
+    }
+
+    func playNext(_ track: Track) {
+        guard let c = client else { return }
+        if current == nil {
+            playList(TrackList(client: c, first: track), from: 0)
+            return
+        }
+        if let list = activeList {
+            var order = shuffledOrder
+            let copy = list.insertingNext(track, after: listIndex, order: &order)
+            activeList = copy
+            if let order, let position = order.firstIndex(of: listIndex) {
+                installShuffle(order, for: copy, through: max(shuffleThrough, position + 1))
+            }
+            if case .idle = phase { advanceList(copy); return }
+        } else {
+            var next = track
+            next.queuedInRadio = true
+            queue.removeAll { $0.id == track.id }
+            queue.insert(next, at: 0)
+        }
+        statusLine = "Следующий трек — \(track.title)"
+        savePlayback()
     }
 
     // MARK: wave / queue
@@ -722,10 +1006,17 @@ final class PlayerModel: ObservableObject {
 
     func toggleShuffle() {
         guard let list = activeList else { return }
-        if shuffledOrder != nil { clearShuffle(); return }
+        if shuffledOrder != nil { clearShuffle(); savePlayback(); return }
         // Перемешиваем индексы, чтобы не менять сам плейлист и не прерывать песню.
-        shuffledOrder = [listIndex] + list.tracks.indices.filter { $0 != listIndex }.shuffled()
-        shuffleThrough = 0
+        let order = [listIndex] + list.tracks.indices.filter { $0 != listIndex }.shuffled()
+        installShuffle(order, for: list, through: 0)
+        savePlayback()
+        if list.more { Task { await list.loadMore() } }
+    }
+
+    private func installShuffle(_ indices: [Int], for list: TrackList, through position: Int) {
+        shuffledOrder = indices
+        shuffleThrough = min(max(position, 0), indices.count - 1)
         shuffleUpdates = list.$tracks.dropFirst().sink { [weak self] tracks in
             guard let self, var order = self.shuffledOrder, tracks.count > order.count else { return }
             // Новые страницы подмешиваются только в ещё не сыгранную часть очереди.
@@ -734,7 +1025,6 @@ final class PlayerModel: ObservableObject {
             }
             self.shuffledOrder = order
         }
-        if list.more { Task { await list.loadMore() } }
     }
 
     private func adjacentIndex(_ step: Int, in list: TrackList) -> Int? {
@@ -778,13 +1068,15 @@ final class PlayerModel: ObservableObject {
         let ticket = itemID
         Task {
             if list.more { await list.loadMore() }
-            guard itemID == ticket, activeList === list else { return }
-            if let nextIndex = adjacentIndex(1, in: list) {
-                playList(list, from: nextIndex)
+            // За время загрузки пользователь мог поставить другой трек следующим.
+            guard itemID == ticket, let playback = activeList else { return }
+            if let nextIndex = adjacentIndex(1, in: playback) {
+                playList(playback, from: nextIndex)
             } else {
                 elapsed = 0
                 phase = .idle
-                statusLine = list.failure ?? "Конец списка"
+                statusLine = playback.failure ?? "Конец списка"
+                savePlayback()
                 updateNowPlaying()
                 onTick?()
             }
@@ -868,8 +1160,10 @@ final class PlayerModel: ObservableObject {
             let played = elapsed
             let bid = batchId
             let st = station
-            Task { await c.feedback(station: st, type: userSkip ? "skip" : "trackFinished",
-                                    batchId: bid, trackId: cur.id, playedSec: played) }
+            if !cur.queuedInRadio {
+                Task { await c.feedback(station: st, type: userSkip ? "skip" : "trackFinished",
+                                        batchId: bid, trackId: cur.id, playedSec: played) }
+            }
         }
         guard !queue.isEmpty else {
             phase = .loading
@@ -898,14 +1192,14 @@ final class PlayerModel: ObservableObject {
         player.replaceCurrentItem(with: nil)
     }
 
-    private func play(track: Track) {
+    private func play(track: Track, at offset: Double = 0) {
         guard let c = client else { return }
         stopItem()
         let ticket = itemID
         phase = .loading
         statusLine = ""
         current = track
-        elapsed = 0
+        elapsed = offset
         artwork = nil
         onTick?()
         loadArtwork(for: track)
@@ -924,14 +1218,20 @@ final class PlayerModel: ObservableObject {
                     }
                 }
                 player.replaceCurrentItem(with: item)
+                if offset > 0 {
+                    let target = CMTime(seconds: offset, preferredTimescale: 600)
+                    _ = await player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    guard itemID == ticket else { return }
+                }
                 player.play()
                 phase = .playing
                 statusLine = ""
-                if activeList == nil {
+                if activeList == nil && !track.queuedInRadio {
                     let bid = batchId
                     let st = station
                     Task { await c.feedback(station: st, type: "trackStarted", batchId: bid, trackId: track.id) }
                 }
+                savePlayback()
                 updateNowPlaying()
             } catch {
                 guard itemID == ticket else { return }
@@ -961,13 +1261,22 @@ final class PlayerModel: ObservableObject {
         case .playing:
             player.pause()
             phase = .paused
+            savePlayback()
         case .paused:
-            player.play()
-            phase = .playing
+            if player.currentItem == nil, let track = current {
+                // Ссылка на поток живёт недолго. Получаем её только после нажатия Play.
+                play(track: track, at: elapsed)
+                if activeList == nil { topUpQueueIfNeeded() }
+            } else {
+                player.play()
+                phase = .playing
+            }
         case .idle:
             if let list = activeList { startList(list, shuffled: shuffledOrder != nil) } else { startWave() }
         case .error:
-            if let list = activeList { playList(list, from: listIndex) } else { startWave() }
+            if let current, elapsed > 0 { play(track: current, at: elapsed) }
+            else if let list = activeList { playList(list, from: listIndex) }
+            else { startWave() }
         default: break
         }
         updateNowPlaying()
@@ -1044,8 +1353,9 @@ final class PlayerModel: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        if player.currentItem != nil { player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) }
         elapsed = seconds
+        if let c = client, let current { savePosition(c.uid, current) }
         updateNowPlaying()
     }
 
@@ -1061,6 +1371,9 @@ final class PlayerModel: ObservableObject {
         if isPlaying && !isScrubbing {
             let t = player.currentTime().seconds
             if t.isFinite { elapsed = t }
+            if abs(Int(elapsed) - lastSavedSecond) >= 5, let c = client, let current {
+                savePosition(c.uid, current)
+            }
         }
         onTick?()
     }
@@ -1226,7 +1539,9 @@ struct LibraryView: View {
             HStack(spacing: 4) {
                 ForEach(Tab.allCases, id: \.self) { item in
                     Button {
-                        section = tab == item ? "" : item.rawValue
+                        let collapse = model.destinations.isEmpty && tab == item
+                        model.destinations.removeAll()
+                        section = collapse ? "" : item.rawValue
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: item.symbol).frame(height: 13)
@@ -1237,19 +1552,24 @@ struct LibraryView: View {
                         .foregroundColor(.white.opacity(tab == item || hovered == item ? 1 : 0.72))
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background {
-                            if tab == item { RoundedRectangle(cornerRadius: 9).fill(waveGradient) }
+                            if tab == item && model.destinations.isEmpty { RoundedRectangle(cornerRadius: 9).fill(waveGradient) }
                             else if hovered == item { RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.1)) }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .onHover { hovered = $0 ? item : nil }
-                    .help(tab == item ? "Свернуть" : item.rawValue)
+                    .help(tab == item && model.destinations.isEmpty ? "Свернуть" : item.rawValue)
                 }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
-            if section == "queue", let list = model.activeList {
+            if let destination = model.destinations.last {
+                quickPage(destination)
+                    .frame(height: 262, alignment: .top)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+            } else if section == "queue", let list = model.activeList {
                 VStack(spacing: 6) {
                     HStack(spacing: 4) {
                         heading(list.title)
@@ -1314,10 +1634,50 @@ struct LibraryView: View {
             artistTracks = nil
             DispatchQueue.main.async { model.onTick?() }
         }
+        .onChange(of: model.destinations.count) { _ in
+            DispatchQueue.main.async { model.onTick?() }
+        }
+        .onChange(of: model.playlistRevision) { _ in
+            playlists = nil
+            playlistError = nil
+            if let selected { self.selected = TrackList(client: favorites.client, source: selected.source) }
+        }
+    }
+
+    @ViewBuilder private func quickPage(_ destination: PlayerModel.Destination) -> some View {
+        switch destination {
+        case .artist(let artist, let list):
+            ArtistDetail(model: model, artist: artist, allSongs: list, goBack: goBack).id(list.id)
+        case .album(let list):
+            VStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    HoverIcon(symbol: "chevron.left", size: 12, help: "Назад", action: goBack)
+                    heading(list.title)
+                    ListActions(model: model, list: list)
+                }
+                songs(list)
+            }
+        case .addToPlaylist(let track):
+            VStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    HoverIcon(symbol: "chevron.left", size: 12, help: "Назад", action: goBack)
+                    heading("Добавить в плейлист")
+                    if model.addingTrack { ProgressView().controlSize(.small) }
+                }
+                Text("\(track.artist) — \(track.title)")
+                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
+                PlaylistPicker(model: model, client: favorites.client, track: track).id(track.id)
+            }
+        }
+    }
+
+    private func goBack() {
+        _ = model.destinations.popLast()
     }
 
     private func openArtist(_ artist: YMArtist) {
-        if let current = model.activeList, case .artist(let playing) = current.source, playing.id == artist.id {
+        if let current = model.activeList, !current.edited, case .artist(let playing) = current.source, playing.id == artist.id {
             artistTracks = current
         } else {
             artistTracks = TrackList(client: favorites.client, source: .artist(artist))
@@ -1425,6 +1785,52 @@ struct LibraryView: View {
 
     private func songs(_ list: TrackList) -> some View {
         TrackRows(model: model, list: list).id(list.id)
+    }
+}
+
+struct PlaylistPicker: View {
+    @ObservedObject var model: PlayerModel
+    let client: YMClient
+    let track: Track
+    @State private var items: [YMPlaylist]?
+    @State private var failed = false
+
+    var body: some View {
+        if let items {
+            if items.isEmpty {
+                Text("Нет доступных плейлистов для добавления")
+                    .font(.caption).foregroundColor(.secondary).frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 3) {
+                        ForEach(items) { playlist in
+                            Button { model.addTrack(track, to: playlist) } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: "music.note.list").foregroundStyle(waveGradient)
+                                    Text(playlist.name).lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "plus").foregroundColor(.secondary)
+                                }
+                                .font(.system(size: 12, weight: .medium)).padding(.vertical, 4)
+                            }
+                            .buttonStyle(LibraryRowStyle())
+                            .disabled(model.addingTrack)
+                        }
+                    }
+                }
+            }
+        } else if failed {
+            Button("Загрузить плейлисты ещё раз") { failed = false }
+        } else {
+            ProgressView().controlSize(.small).frame(maxHeight: .infinity).task {
+                do {
+                    let playlists = try await client.ownPlaylists()
+                    if !Task.isCancelled { items = playlists.filter(client.canEdit) }
+                } catch {
+                    if !Task.isCancelled { failed = true }
+                }
+            }
+        }
     }
 }
 
@@ -1562,7 +1968,7 @@ struct ArtistDetail: View {
 
     private func open(_ album: YMAlbum, play: Bool) {
         let list: TrackList
-        if let current = model.activeList, case .album(let playing) = current.source, playing.id == album.id {
+        if let current = model.activeList, !current.edited, case .album(let playing) = current.source, playing.id == album.id {
             list = current
         } else {
             list = TrackList(client: allSongs.client, source: .album(album))
@@ -1692,6 +2098,67 @@ struct LibraryRowStyle: ButtonStyle {
     }
 }
 
+struct TrackMenu: View {
+    let model: PlayerModel
+    let track: Track
+
+    var body: some View {
+        Button { model.playNext(track) } label: {
+            Label("Играть следующим", systemImage: "text.insert")
+        }
+        Button { model.destinations.append(.addToPlaylist(track)) } label: {
+            Label("Добавить в плейлист…", systemImage: "text.badge.plus")
+        }
+        .disabled(track.albumId == nil)
+        Divider()
+        if track.performers.count > 1 {
+            Menu("Открыть исполнителя") {
+                ForEach(track.performers) { artist in
+                    Button(artist.name) { model.openArtist(artist) }
+                }
+            }
+        } else {
+            Button {
+                if let artist = track.performers.first { model.openArtist(artist) }
+            } label: {
+                Label("Открыть исполнителя", systemImage: "person")
+            }
+            .disabled(track.performers.isEmpty)
+        }
+        Button {
+            if let album = track.linkedAlbum { model.openAlbum(album) }
+        } label: {
+            Label("Открыть альбом", systemImage: "opticaldisc")
+        }
+        .disabled(track.albumId == nil)
+    }
+}
+
+struct ArtistLinks: View {
+    let model: PlayerModel
+    let track: Track
+    @State private var hovered: FlexID?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if track.performers.isEmpty {
+                Text(track.artist).allowsHitTesting(false)
+            } else {
+                ForEach(track.performers) { artist in
+                    if artist.id != track.performers.first?.id { Text(", ") }
+                    Button { model.openArtist(artist) } label: {
+                        Text(artist.name).underline(hovered == artist.id)
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovered = $0 ? artist.id : nil }
+                    .help("Открыть исполнителя «\(artist.name)»")
+                }
+            }
+        }
+        .lineLimit(1)
+    }
+}
+
 struct TrackRows: View {
     @ObservedObject var model: PlayerModel
     @ObservedObject var list: TrackList
@@ -1701,7 +2168,7 @@ struct TrackRows: View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    if showingQueue, let order = model.shuffledOrder {
+                    if showingQueue, model.activeList === list, let order = model.shuffledOrder {
                         ForEach(order, id: \.self) { index in
                             row(list.tracks[index], index: index)
                         }
@@ -1738,6 +2205,7 @@ struct TrackRows: View {
         case .album: return "В альбоме нет доступных треков"
         case .favorites: return "Пока нет любимых треков"
         case .playlist: return "В плейлисте нет доступных треков"
+        case .queue: return "Очередь пуста"
         }
     }
 
@@ -1749,18 +2217,9 @@ struct TrackRows: View {
             else { model.playList(list, from: index) }
         } label: {
             HStack(spacing: 9) {
-                AsyncImage(url: track.coverURL(size: 100)) { image in
-                    image.resizable().scaledToFill()
-                } placeholder: {
-                    Color.white.opacity(0.08).overlay(Image(systemName: "music.note").font(.caption))
-                }
-                .frame(width: 32, height: 32)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title).font(.system(size: 12, weight: .medium))
-                    Text(track.artist).font(.system(size: 11)).foregroundColor(.secondary)
-                }
-                .lineLimit(1)
+                Color.clear.frame(width: 32, height: 32)
+                Text(track.title).font(.system(size: 12, weight: .medium))
+                    .lineLimit(1).padding(.bottom, 15)
                 Spacer(minLength: 4)
                 if active {
                     Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
@@ -1772,6 +2231,27 @@ struct TrackRows: View {
         }
         .buttonStyle(LibraryRowStyle(active: active))
         .help("\(track.artist) — \(track.title)")
+        .overlay(alignment: .leading) {
+            // Ссылки поверх кнопки воспроизведения получают клик независимо от неё.
+            HStack(spacing: 9) {
+                AsyncImage(url: track.coverURL(size: 100)) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Color.white.opacity(0.08).overlay(Image(systemName: "music.note").font(.caption))
+                }
+                .frame(width: 32, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+                .onTapGesture { if let album = track.linkedAlbum { model.openAlbum(album) } }
+                .allowsHitTesting(track.albumId != nil)
+                .help("Открыть альбом «\(track.album)»")
+                ArtistLinks(model: model, track: track)
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+                    .offset(y: 8)
+            }
+            .padding(.leading, 6).padding(.trailing, active ? 68 : 46)
+        }
+        .contextMenu { TrackMenu(model: model, track: track) }
     }
 }
 
@@ -1895,16 +2375,21 @@ struct PlayerView: View {
     private var playerBody: some View {
         VStack(spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                cover
+                if let album = model.current?.linkedAlbum {
+                    Button { model.openAlbum(album) } label: { cover }
+                        .buttonStyle(.plain)
+                        .help("Открыть альбом «\(album.name)»")
+                } else { cover }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(model.current?.title ?? "")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(2)
-                    Text(model.current?.artist ?? "")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.65))
-                        .lineLimit(1)
+                    if let track = model.current {
+                        ArtistLinks(model: model, track: track)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.7))
+                    }
                     if let album = model.current?.album, !album.isEmpty, album != model.activeList?.title {
                         Text(album)
                             .font(.system(size: 10))
@@ -1913,7 +2398,9 @@ struct PlayerView: View {
                     }
                     if let list = model.activeList {
                         Button {
-                            section = section == "queue" ? "" : "queue"
+                            let collapse = section == "queue" && model.destinations.isEmpty
+                            model.destinations.removeAll()
+                            section = collapse ? "" : "queue"
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "list.bullet")
@@ -1937,6 +2424,10 @@ struct PlayerView: View {
                     }
                 }
                 Spacer(minLength: 14)
+            }
+            .contentShape(Rectangle())
+            .contextMenu {
+                if let track = model.current { TrackMenu(model: model, track: track) }
             }
 
             progressRow
@@ -2222,6 +2713,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var clickMonitorGlobal: Any?
     var clickMonitorLocal: Any?
     var pendingRelease: GHRelease?   // найденное обновление (новее APP_VERSION)
+
+    func applicationWillTerminate(_ note: Notification) {
+        model.savePlayback()
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)

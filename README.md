@@ -19,7 +19,23 @@ Click the menu bar icon and choose a tab below the playback controls. Click the 
 
 Shuffle in a list header starts playback with a random track. Shuffle next to the like and dislike buttons changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
 
-Click the list name and chevron below the current song to show or hide the queue. The app remembers this preference. After a restart, the queue becomes available when you pick music again.
+Click the list name and chevron below the current song to show or hide the queue. The app remembers this preference.
+
+## Track shortcuts
+
+Click an artist’s name to open their page or click cover art to open the album. These shortcuts work in the player and track lists. For collaborations you can select an individual artist.
+
+Right-click a song for more actions.
+
+- **Играть следующим** (Play next) changes the local queue. With no current track, playback starts with your selection.
+- **Добавить в плейлист** (Add to playlist) lets you choose one of your Yandex Music playlists and appends the song to it. The player tells you if it is already there.
+- **Открыть исполнителя** and **Открыть альбом** open the artist or album. These actions depend on the IDs supplied by Yandex Music.
+
+## Resume playback
+
+Starting with 0.9.0, the app restores the track, position, queue and shuffle order on launch. Press ▶ to resume. My Wave keeps the recommendations already received and your recent playback history.
+
+Each account has a separate local file in `~/Library/Application Support/io.github.westakofgit.mywavebar/`. It stores track and queue metadata, including the query when playing search results. The app also saves playback position in preferences. The queue file excludes the OAuth token, temporary audio URLs and audio files.
 
 Playback continues in order when you close the menu or browse another tab. The player stops at the end of the list. To resume recommendations, right-click the menu bar icon and choose **Запустить Мою волну**.
 
