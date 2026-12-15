@@ -1,10 +1,10 @@
 <p align="center"><img src="assets/icon-1024.png" width="128" alt="MyWaveBar icon"></p>
 
-# MyWaveBar Library
+# MyWaveBar Yandex Music
 
-[Download for macOS · Apple Silicon and Intel](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Library.app.zip) · [Releases](https://github.com/westakofgit/mywavebar/releases)
+[Download for macOS · Apple Silicon and Intel](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Yandex-Music.app.zip) · [Releases](https://github.com/westakofgit/mywavebar/releases)
 
-This fork of [MyWaveBar by meduzkin](https://github.com/meduzkin/mywavebar) adds Yandex Music playlists, liked tracks and search to the macOS menu bar. You can install it alongside the original.
+An unofficial Yandex Music player for the macOS menu bar. This fork of [MyWaveBar by meduzkin](https://github.com/meduzkin/mywavebar) was called MyWaveBar Library before version 0.7.0. You can install it alongside the original.
 
 🇷🇺 [Русская версия](README.ru.md)
 
@@ -14,9 +14,10 @@ Click the menu bar icon and choose a tab below the playback controls. Click the 
 
 - **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
 - **Любимые** loads your liked tracks in library order, one batch at a time.
-- **Поиск** searches the catalog for tracks by title or artist as you type.
+- **Исполнители** lists the artists you have liked. Click an artist to browse their tracks.
+- **Поиск** searches for artists and tracks together. Scroll horizontally through the artists. The arrow next to an artist’s name takes you back to the same search.
 
-Playback continues in order when you close the menu or browse another tab. The player stops at the end of the list. Click **Вернуться к Моей волне** to resume personal recommendations.
+Playback continues in order when you close the menu or browse another tab. The player stops at the end of the list. To resume recommendations, right-click the menu bar icon and choose **Запустить Мою волну**.
 
 ## Controls
 
@@ -36,8 +37,8 @@ UI language is Russian (so is the target audience of Yandex Music).
 
 Requires macOS 13+ and an active Yandex Plus subscription.
 
-1. [Download the ZIP](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Library.app.zip) and unzip it.
-2. Move **MyWaveBar Library.app** to Applications and open it. Look for its icon in the menu bar.
+1. [Download the ZIP](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Yandex-Music.app.zip) and unzip it.
+2. Move **MyWaveBar Yandex Music.app** to Applications and open it. Look for its icon in the menu bar.
 3. If prompted, follow the sign-in instructions in the player. You can close the browser tab after authorization.
 
 The app has an ad-hoc signature without an Apple Developer ID. macOS may block the first launch. If you trust the source, use **Open Anyway** under System Settings → Privacy & Security.
@@ -48,14 +49,14 @@ Build from source (needs only Xcode Command Line Tools):
 git clone https://github.com/westakofgit/mywavebar.git
 cd mywavebar
 ./build.sh                      # universal arm64+x86_64 binary + .app bundle
-open "MyWaveBar Library.app"
+open "MyWaveBar Yandex Music.app"
 ```
 
 Autostart: right-click the menu-bar icon → «Запускать при входе» (registers a native Login Item via `SMAppService`).
 
 ## Token
 
-Use your own Yandex Music OAuth token. Paste it only into the app. MyWaveBar Library saves it in `~/.config/ymdl/token` (mode 600). The original MyWaveBar and ymdl share this file, so changing the saved token also affects those apps.
+Use your own Yandex Music OAuth token. Paste it only into the app. MyWaveBar Yandex Music saves it in `~/.config/ymdl/token` (mode 600). The original MyWaveBar and ymdl share this file, so changing the saved token also affects those apps.
 
 Lookup order: `$YANDEX_MUSIC_TOKEN` → `~/.config/ymdl/token` → `~/.secrets/yandex-music`.
 

@@ -1,4 +1,4 @@
-// MyWaveBar Library — форк MyWaveBar от meduzkin. Добавлены коллекция, поиск и очередь треков.
+// MyWaveBar Yandex Music — форк MyWaveBar от meduzkin с коллекцией, исполнителями и поиском.
 //
 // Один бинарник, без зависимостей: неофициальный API Яндекс Музыки
 // (тот же, что у yandex-music-downloader/ymdl.py), стрим mp3 через AVPlayer.
@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.6.0"
+let APP_VERSION = "0.7.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -65,6 +65,39 @@ struct FlexID: Decodable, Hashable {
 struct YMEnvelope<T: Decodable>: Decodable { let result: T }
 
 struct APIArtist: Decodable { let name: String? }
+
+struct YMArtist: Decodable, Identifiable {
+    struct Cover: Decodable { let uri: String? }
+    let id: FlexID
+    let name: String
+    let cover: Cover?
+    let ogImage: String?
+
+    var photoURL: URL? {
+        guard let raw = cover?.uri ?? ogImage, !raw.isEmpty else { return nil }
+        let path = raw.replacingOccurrences(of: "%%", with: "100x100")
+        return URL(string: path.hasPrefix("https://") ? path : "https://" + path)
+    }
+}
+
+/// В коллекции с временными метками данные лежат внутри artist, в поиске — на верхнем уровне.
+struct ArtistEntry: Decodable {
+    enum CodingKeys: String, CodingKey { case artist }
+    let artist: YMArtist?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.artist) { artist = try? container.decode(YMArtist.self, forKey: .artist) }
+        else { artist = try? YMArtist(from: decoder) }
+    }
+}
+
+struct ArtistTracks: Decodable {
+    struct Pager: Decodable { let total: Int; let perPage: Int? }
+    let tracks: [APITrack]
+    let pager: Pager?
+}
+
 struct APIAlbum: Decodable {
     let id: FlexID?
     let title: String?
@@ -143,13 +176,19 @@ struct YMPlaylist: Decodable, Identifiable, Hashable {
 struct SavedPlaylist: Decodable { let playlist: YMPlaylist? }
 struct PlaylistContents: Decodable { let tracks: [TrackReference]? }
 
-struct TrackSearch: Decodable {
-    struct Matches: Decodable {
+struct MusicSearch: Decodable {
+    struct Matches<Item: Decodable>: Decodable {
         let total: Int?
         let perPage: Int?
-        let results: [APITrack]?
+        let results: [Item]?
+
+        func hasMore(after page: Int) -> Bool {
+            guard let results, !results.isEmpty else { return false }
+            return (page + 1) * max(perPage ?? results.count, 1) < (total ?? 0)
+        }
     }
-    let tracks: Matches?
+    let tracks: Matches<APITrack>?
+    let artists: Matches<ArtistEntry>?
 }
 
 // MARK: - Track (доменная модель)
@@ -333,16 +372,36 @@ final class YMClient {
         }
     }
 
-    func search(_ text: String, page: Int) async throws -> (tracks: [Track], more: Bool) {
-        let result = try await getJSON("/search", query: [
+    private func search(_ text: String, type: String, page: Int) async throws -> MusicSearch {
+        try await getJSON("/search", query: [
             URLQueryItem(name: "text", value: text),
-            URLQueryItem(name: "type", value: "track"),
+            URLQueryItem(name: "type", value: type),
             URLQueryItem(name: "page", value: String(page))
-        ], as: TrackSearch.self)
-        guard let matches = result.tracks, let items = matches.results, !items.isEmpty else { return ([], false) }
-        let perPage = max(matches.perPage ?? items.count, 1)
-        let more = (page + 1) * perPage < (matches.total ?? 0)
-        return (items.filter { $0.available != false }.map(Track.init(api:)), more)
+        ], as: MusicSearch.self)
+    }
+
+    func searchTracks(_ text: String, page: Int) async throws -> (tracks: [Track], more: Bool) {
+        let matches = try await search(text, type: "track", page: page).tracks
+        let items = matches?.results ?? []
+        return (items.filter { $0.available != false }.map(Track.init(api:)), matches?.hasMore(after: page) == true)
+    }
+
+    func artists(query: String?, page: Int) async throws -> (artists: [YMArtist], more: Bool) {
+        if let query {
+            let matches = try await search(query, type: "artist", page: page).artists
+            return ((matches?.results ?? []).compactMap(\.artist), matches?.hasMore(after: page) == true)
+        }
+        let saved = try await getJSON("/users/\(uid)/likes/artists?with-timestamps=true", as: [ArtistEntry].self)
+        return (saved.compactMap(\.artist), false)
+    }
+
+    func artistTracks(_ artist: YMArtist, page: Int) async throws -> (tracks: [Track], more: Bool) {
+        let size = 50
+        let result = try await getJSON("/artists/\(artist.id.value)/tracks?page=\(page)&page-size=\(size)",
+                                       as: ArtistTracks.self)
+        let more = result.pager.map { (page + 1) * max($0.perPage ?? size, 1) < $0.total }
+            ?? (result.tracks.count == size)
+        return (result.tracks.filter { $0.available != false }.map(Track.init(api:)), !result.tracks.isEmpty && more)
     }
 
     func setLike(trackId: String, liked: Bool) async throws {
@@ -375,6 +434,7 @@ final class TrackList: ObservableObject, Identifiable {
     enum Source {
         case favorites
         case playlist(YMPlaylist)
+        case artist(YMArtist)
         case search(String)
     }
 
@@ -397,6 +457,7 @@ final class TrackList: ObservableObject, Identifiable {
         switch source {
         case .favorites: return "Мне нравится"
         case .playlist(let playlist): return playlist.name
+        case .artist(let artist): return artist.name
         case .search(let query): return "Поиск · \(query)"
         }
     }
@@ -413,7 +474,12 @@ final class TrackList: ObservableObject, Identifiable {
                 repeat {
                     switch source {
                     case .search(let query):
-                        let result = try await client.search(query, page: page)
+                        let result = try await client.searchTracks(query, page: page)
+                        tracks.append(contentsOf: result.tracks)
+                        more = result.more
+                        page += 1
+                    case .artist(let artist):
+                        let result = try await client.artistTracks(artist, page: page)
                         tracks.append(contentsOf: result.tracks)
                         more = result.more
                         page += 1
@@ -722,7 +788,7 @@ final class PlayerModel: ObservableObject {
         onTick?()
         loadArtwork(for: track)
 
-        Task {
+        Task { [self] in
             do {
                 let url = try await c.directURL(trackId: track.id)
                 guard itemID == ticket else { return }
@@ -1000,18 +1066,20 @@ struct HoverIcon: View {
     }
 }
 
-// MARK: - Плейлисты, любимые треки и поиск в меню-баре
+// MARK: - Коллекция и поиск в меню-баре
 
 struct LibraryView: View {
     enum Tab: String, CaseIterable {
         case playlists = "Плейлисты"
         case favorites = "Любимые"
+        case artists = "Исполнители"
         case search = "Поиск"
 
         var symbol: String {
             switch self {
             case .playlists: return "music.note.list"
             case .favorites: return "heart.fill"
+            case .artists: return "person.2.fill"
             case .search: return "magnifyingglass"
             }
         }
@@ -1024,6 +1092,7 @@ struct LibraryView: View {
     @State private var playlists: [YMPlaylist]?
     @State private var playlistError: String?
     @State private var selected: TrackList?
+    @State private var artistTracks: TrackList?
     @State private var query = ""
     @State private var results: TrackList?
     @FocusState private var searching: Bool
@@ -1036,16 +1105,17 @@ struct LibraryView: View {
                     Button {
                         tab = tab == item ? nil : item
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: item.symbol)
-                            Text(item.rawValue)
+                        VStack(spacing: 3) {
+                            Image(systemName: item.symbol).frame(height: 13)
+                            Text(item.rawValue).font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1).minimumScaleFactor(0.9)
                         }
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.white.opacity(tab == item || hovered == item ? 1 : 0.72))
-                        .frame(maxWidth: .infinity, minHeight: 27)
+                        .frame(maxWidth: .infinity, minHeight: 38)
                         .background {
-                            if tab == item { Capsule().fill(waveGradient) }
-                            else if hovered == item { Capsule().fill(.white.opacity(0.1)) }
+                            if tab == item { RoundedRectangle(cornerRadius: 9).fill(waveGradient) }
+                            else if hovered == item { RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.1)) }
                         }
                         .contentShape(Rectangle())
                     }
@@ -1075,12 +1145,29 @@ struct LibraryView: View {
                     case .favorites:
                         heading("Мне нравится")
                         songs(favorites)
-                    case .search:
-                        searchField
-                        if let results { songs(results) }
-                        else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            message("Введите название трека или имя исполнителя")
-                        } else { spinner }
+                    case .artists, .search:
+                        if let artistTracks {
+                            HStack(spacing: 3) {
+                                HoverIcon(symbol: "chevron.left", size: 12,
+                                          help: tab == .search ? "К результатам поиска" : "Все исполнители") {
+                                    self.artistTracks = nil
+                                }
+                                heading(artistTracks.title)
+                            }
+                            songs(artistTracks)
+                        } else if tab == .artists {
+                            heading("Мои исполнители")
+                            ArtistPicker(client: favorites.client, query: nil, select: openArtist)
+                        } else {
+                            searchField
+                            if let results, case .search(let text) = results.source {
+                                // Оба списка грузятся параллельно, каждый со своей пагинацией.
+                                ArtistPicker(client: favorites.client, query: text, select: openArtist).id(results.id)
+                                songs(results)
+                            } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                message("Введите название трека или имя исполнителя")
+                            } else { spinner }
+                        }
                     }
                 }
                 .frame(height: 262, alignment: .top)
@@ -1090,8 +1177,13 @@ struct LibraryView: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: tab) { _ in
+            artistTracks = nil
             DispatchQueue.main.async { model.onTick?() }
         }
+    }
+
+    private func openArtist(_ artist: YMArtist) {
+        artistTracks = TrackList(client: favorites.client, source: .artist(artist))
     }
 
     private func heading(_ title: String) -> some View {
@@ -1198,6 +1290,96 @@ struct LibraryView: View {
     }
 }
 
+struct ArtistPicker: View {
+    let client: YMClient
+    let query: String?
+    let select: (YMArtist) -> Void
+    @State private var artists: [YMArtist] = []
+    @State private var page = 0
+    @State private var more = true
+    @State private var failure: String?
+
+    var body: some View {
+        if query == nil {
+            if artists.isEmpty && !more {
+                Text("В коллекции пока нет исполнителей")
+                    .font(.system(size: 12)).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(artists) { artist in row(artist) }
+                        nextPage
+                    }
+                }
+            }
+        } else if !artists.isEmpty || more {
+            VStack(alignment: .leading, spacing: 3) {
+                sectionTitle("Исполнители")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 5) {
+                        ForEach(artists) { artist in
+                            row(artist)
+                                .frame(width: 145)
+                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        nextPage
+                    }
+                }
+                .frame(height: 38)
+                sectionTitle("Треки")
+            }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary)
+            .padding(.leading, 6)
+    }
+
+    private func row(_ artist: YMArtist) -> some View {
+        Button { select(artist) } label: {
+            HStack(spacing: 8) {
+                AsyncImage(url: artist.photoURL) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Color.white.opacity(0.08).overlay(Image(systemName: "person.fill").foregroundStyle(waveGradient))
+                }
+                .frame(width: 28, height: 28).clipShape(Circle())
+                Text(artist.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                Spacer(minLength: 0)
+                if query == nil {
+                    Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                }
+            }
+        }
+        .buttonStyle(LibraryRowStyle())
+        .help("Треки · \(artist.name)")
+    }
+
+    @ViewBuilder private var nextPage: some View {
+        if let failure {
+            Button("Не удалось загрузить. Повторить") { self.failure = nil }
+                .font(.caption).help(failure)
+        } else if more {
+            ProgressView().controlSize(.small).padding(6)
+                .task(id: page) {
+                    do {
+                        let result = try await client.artists(query: query, page: page)
+                        guard !Task.isCancelled else { return }
+                        var known = Set(artists.map(\.id))
+                        let additions = result.artists.filter { known.insert($0.id).inserted }
+                        artists.append(contentsOf: additions)
+                        more = result.more && !additions.isEmpty
+                        page += 1
+                    } catch {
+                        if !Task.isCancelled { failure = error.localizedDescription }
+                    }
+                }
+        }
+    }
+}
+
 struct LibraryRowStyle: ButtonStyle {
     var active = false
     @State private var hovered = false
@@ -1240,6 +1422,7 @@ struct TrackRows: View {
     private var emptyText: String {
         switch list.source {
         case .search: return "Треки не найдены"
+        case .artist: return "У исполнителя нет доступных треков"
         case .favorites: return "Пока нет любимых треков"
         case .playlist: return "В плейлисте нет доступных треков"
         }
@@ -1422,15 +1605,6 @@ struct PlayerView: View {
 
             progressRow
             controlsRow
-
-            if model.activeList != nil {
-                Button(action: model.resetToMyWave) {
-                    Label("Вернуться к Моей волне", systemImage: "waveform")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.white.opacity(0.8))
-                }
-                .buttonStyle(.plain)
-            }
 
             if !model.statusLine.isEmpty {
                 Text(model.statusLine)
@@ -1759,7 +1933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         btn.title = text
         btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)" }
-            ?? (model.hasToken ? "MyWaveBar Library" : "MyWaveBar Library — нужен токен (клик)")
+            ?? (model.hasToken ? "MyWaveBar Yandex Music" : "MyWaveBar Yandex Music — нужен токен (клик)")
 
         // окна подстраиваем под высоту контента (token-view ↔ плеер)
         if let p = panel, p.isVisible, let cv = p.contentView {
@@ -1987,7 +2161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func alertInfo(_ text: String) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = "MyWaveBar Library"
+        a.messageText = "MyWaveBar Yandex Music"
         a.informativeText = text
         a.runModal()
     }
@@ -2034,7 +2208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menu.addItem(withTitle: "Проверить обновления…",
                          action: #selector(menuCheckUpdates), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: "MyWaveBar Library v\(APP_VERSION)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "MyWaveBar Yandex Music v\(APP_VERSION)", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         statusItem.menu = menu
