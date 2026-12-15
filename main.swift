@@ -1,4 +1,4 @@
-// MyWaveBar — компактный плеер «Моя волна» в меню-баре macOS.
+// MyWaveBar Library — форк MyWaveBar от meduzkin. Добавлены коллекция, поиск и очередь треков.
 //
 // Один бинарник, без зависимостей: неофициальный API Яндекс Музыки
 // (тот же, что у yandex-music-downloader/ymdl.py), стрим mp3 через AVPlayer.
@@ -15,11 +15,11 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.5.0"
+let APP_VERSION = "0.6.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
-let REPO_SLUG = "meduzkin/mywavebar"
+let REPO_SLUG = "westakofgit/mywavebar"
 let OAUTH_URL = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
 
 // MARK: - Token
@@ -53,7 +53,7 @@ enum TokenStore {
 // MARK: - API models
 
 /// id у Яндекса приходит то числом, то строкой — нормализуем в String.
-struct FlexID: Decodable {
+struct FlexID: Decodable, Hashable {
     let value: String
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -72,6 +72,7 @@ struct APIAlbum: Decodable {
 
 struct APITrack: Decodable {
     let id: FlexID
+    let available: Bool?
     let title: String?
     let durationMs: Int?
     let coverUri: String?
@@ -112,12 +113,43 @@ struct AccountStatusResult: Decodable {
     let plus: Plus?
 }
 
+struct TrackReference: Decodable {
+    let id: FlexID?
+    let track: APITrack?
+    var trackID: String? { track?.id.value ?? id?.value }
+}
+
 struct LikesResult: Decodable {
     struct Library: Decodable {
-        struct Entry: Decodable { let id: FlexID }
-        let tracks: [Entry]?
+        let tracks: [TrackReference]?
     }
     let library: Library?
+}
+
+struct YMPlaylist: Decodable, Identifiable, Hashable {
+    struct Owner: Decodable, Hashable { let uid: FlexID? }
+    let owner: Owner?
+    let uid: FlexID?
+    let kind: FlexID?
+    let playlistUuid: String?
+    let title: String?
+    let trackCount: Int?
+
+    var ownerID: String? { owner?.uid?.value ?? uid?.value }
+    var id: String { playlistUuid ?? "\(ownerID ?? ""):\(kind?.value ?? "")" }
+    var name: String { title ?? "Без названия" }
+}
+
+struct SavedPlaylist: Decodable { let playlist: YMPlaylist? }
+struct PlaylistContents: Decodable { let tracks: [TrackReference]? }
+
+struct TrackSearch: Decodable {
+    struct Matches: Decodable {
+        let total: Int?
+        let perPage: Int?
+        let results: [APITrack]?
+    }
+    let tracks: Matches?
 }
 
 // MARK: - Track (доменная модель)
@@ -198,8 +230,13 @@ final class YMClient {
         return data
     }
 
-    private func getJSON<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
-        guard let url = URL(string: API_BASE + path) else { throw YMError.badResponse(path) }
+    private func getJSON<T: Decodable>(_ path: String, query: [URLQueryItem] = [], as type: T.Type) async throws -> T {
+        guard var components = URLComponents(string: API_BASE + path) else { throw YMError.badResponse(path) }
+        if !query.isEmpty {
+            components.queryItems = query
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        guard let url = components.url else { throw YMError.badResponse(path) }
         let data = try await request(url)
         return try JSONDecoder().decode(YMEnvelope<T>.self, from: data).result
     }
@@ -252,12 +289,60 @@ final class YMClient {
         return url
     }
 
-    func likedTrackIds() async throws -> Set<String> { try await libraryIds("likes") }
-    func dislikedTrackIds() async throws -> Set<String> { try await libraryIds("dislikes") }
-
-    private func libraryIds(_ kind: String) async throws -> Set<String> {
+    func library(_ kind: String) async throws -> [TrackReference] {
         let res = try await getJSON("/users/\(uid)/\(kind)/tracks", as: LikesResult.self)
-        return Set((res.library?.tracks ?? []).map { $0.id.value })
+        return res.library?.tracks ?? []
+    }
+
+    func playlists() async throws -> [YMPlaylist] {
+        let own = try await getJSON("/users/\(uid)/playlists/list", as: [YMPlaylist].self)
+        // Сохранённые плейлисты могут принадлежать другим пользователям.
+        let saved = try? await getJSON("/users/\(uid)/likes/playlists", as: [SavedPlaylist].self)
+        var seen = Set<String>()
+        return (own + (saved ?? []).compactMap(\.playlist)).filter {
+            ($0.kind != nil || $0.playlistUuid != nil) && seen.insert($0.id).inserted
+        }
+    }
+
+    func playlistTracks(_ playlist: YMPlaylist) async throws -> [TrackReference] {
+        let path: String
+        if let kind = playlist.kind?.value {
+            path = "/users/\(playlist.ownerID ?? String(uid))/playlists/\(kind)"
+        } else if let uuid = playlist.playlistUuid {
+            path = "/playlist/\(uuid)"
+        } else {
+            throw YMError.badResponse("нет идентификатора плейлиста")
+        }
+        let result = try await getJSON(path, as: PlaylistContents.self)
+        return result.tracks ?? []
+    }
+
+    /// Яндекс может вернуть только ID, а /tracks — другой порядок или пропуски.
+    func resolve(_ entries: ArraySlice<TrackReference>) async throws -> [Track] {
+        let ids = entries.compactMap { $0.track == nil ? $0.trackID : nil }
+        var details = [String: APITrack]()
+        if !ids.isEmpty {
+            let query = [URLQueryItem(name: "track-ids", value: ids.joined(separator: ","))]
+            let items = try await getJSON("/tracks", query: query, as: [APITrack?].self)
+            for case let item? in items { details[item.id.value] = item }
+        }
+        return entries.compactMap { entry in
+            guard let item = entry.track ?? entry.trackID.flatMap({ details[$0] }),
+                  item.available != false else { return nil }
+            return Track(api: item)
+        }
+    }
+
+    func search(_ text: String, page: Int) async throws -> (tracks: [Track], more: Bool) {
+        let result = try await getJSON("/search", query: [
+            URLQueryItem(name: "text", value: text),
+            URLQueryItem(name: "type", value: "track"),
+            URLQueryItem(name: "page", value: String(page))
+        ], as: TrackSearch.self)
+        guard let matches = result.tracks, let items = matches.results, !items.isEmpty else { return ([], false) }
+        let perPage = max(matches.perPage ?? items.count, 1)
+        let more = (page + 1) * perPage < (matches.total ?? 0)
+        return (items.filter { $0.available != false }.map(Track.init(api:)), more)
     }
 
     func setLike(trackId: String, liked: Bool) async throws {
@@ -282,6 +367,81 @@ final class YMClient {
     }
 }
 
+// MARK: - Коллекция
+
+/// Плеер удерживает выбранный список, даже когда попап закрыт или открыт другой раздел.
+@MainActor
+final class TrackList: ObservableObject, Identifiable {
+    enum Source {
+        case favorites
+        case playlist(YMPlaylist)
+        case search(String)
+    }
+
+    let client: YMClient
+    let source: Source
+    @Published private(set) var tracks: [Track] = []
+    @Published private(set) var more = true
+    @Published private(set) var failure: String?
+    private var entries: ArraySlice<TrackReference>?
+    private var page = 0
+    private var request: Task<Void, Never>?
+
+    init(client: YMClient, source: Source, entries: [TrackReference]? = nil) {
+        self.client = client
+        self.source = source
+        self.entries = entries.map { $0[...] }
+    }
+
+    var title: String {
+        switch source {
+        case .favorites: return "Мне нравится"
+        case .playlist(let playlist): return playlist.name
+        case .search(let query): return "Поиск · \(query)"
+        }
+    }
+
+    func loadMore() async {
+        // Прокрутка списка и автопереход на следующий трек могут запросить одну страницу.
+        if let request { await request.value; return }
+        guard more else { return }
+        failure = nil
+        let task = Task {
+            defer { request = nil }
+            do {
+                let count = tracks.count
+                repeat {
+                    switch source {
+                    case .search(let query):
+                        let result = try await client.search(query, page: page)
+                        tracks.append(contentsOf: result.tracks)
+                        more = result.more
+                        page += 1
+                    case .favorites, .playlist:
+                        if entries == nil {
+                            if case .playlist(let playlist) = source {
+                                entries = try await client.playlistTracks(playlist)[...]
+                            } else {
+                                entries = try await client.library("likes")[...]
+                            }
+                        }
+                        guard let rest = entries else { more = false; return }
+                        let chunk = rest.prefix(100)
+                        let resolved = try await client.resolve(chunk)
+                        tracks.append(contentsOf: resolved)
+                        entries = rest.dropFirst(chunk.count)
+                        more = rest.count > chunk.count
+                    }
+                } while more && tracks.count == count
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+        request = task
+        await task.value
+    }
+}
+
 // MARK: - Player model
 
 @MainActor
@@ -301,6 +461,9 @@ final class PlayerModel: ObservableObject {
     @Published var artwork: NSImage?
     @Published var likedIds: Set<String> = []
     @Published var dislikedIds: Set<String> = []
+    @Published private(set) var favorites: TrackList?
+    @Published private(set) var activeList: TrackList?
+    @Published private(set) var listIndex = 0
     @Published var station: String = DEFAULT_STATION
     @Published var seedTitle: String?
     @Published var volume: Float = UserDefaults.standard.object(forKey: "volume") as? Float ?? 0.8
@@ -318,6 +481,8 @@ final class PlayerModel: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var artworkTask: Task<Void, Never>?
     private var waveStarted = false
+    private var waveID = UUID()
+    private var itemID = UUID()
 
     var isPlaying: Bool { if case .playing = phase { return true }; return false }
     var hasToken: Bool { client != nil }
@@ -346,6 +511,21 @@ final class PlayerModel: ObservableObject {
     }
 
     func resetToken() {
+        stopItem()
+        waveID = UUID()
+        waveStarted = false
+        station = DEFAULT_STATION
+        seedTitle = nil
+        batchId = nil
+        queue.removeAll()
+        history.removeAll()
+        activeList = nil
+        favorites = nil
+        current = nil
+        artwork = nil
+        likedIds.removeAll()
+        dislikedIds.removeAll()
+        updateNowPlaying()
         client = nil
         phase = .needToken
         statusLine = ""
@@ -355,18 +535,26 @@ final class PlayerModel: ObservableObject {
     func adopt(token: String, persist: Bool) {
         let c = YMClient(token: token)
         client = c
-        phase = .idle
+        phase = .loading
         statusLine = "Проверяю токен…"
         Task {
             do {
                 let st = try await c.accountStatus()
+                guard client === c else { return }
+                guard c.uid != 0 else { throw YMError.badResponse("нет идентификатора аккаунта") }
                 if persist { try TokenStore.save(token) }
                 let plus = st.plus?.hasPlus == true ? " · Плюс ✓" : ""
                 statusLine = "Аккаунт: \(st.account.displayName ?? String(c.uid))\(plus)"
-                likedIds = (try? await c.likedTrackIds()) ?? []
-                dislikedIds = (try? await c.dislikedTrackIds()) ?? []
+                async let likes = try? c.library("likes")
+                async let dislikes = try? c.library("dislikes")
+                let (liked, disliked) = await (likes, dislikes)
+                guard client === c else { return }
+                likedIds = Set((liked ?? []).compactMap(\.trackID))
+                dislikedIds = Set((disliked ?? []).compactMap(\.trackID))
+                favorites = TrackList(client: c, source: .favorites, entries: liked)
                 phase = .idle
             } catch {
+                guard client === c else { return }
                 client = nil
                 phase = .needToken
                 statusLine = "Токен не подошёл: \(error.localizedDescription)"
@@ -377,9 +565,58 @@ final class PlayerModel: ObservableObject {
 
     // MARK: wave / queue
 
+    func playList(_ list: TrackList, from index: Int) {
+        guard client === list.client, list.tracks.indices.contains(index) else { return }
+        if activeList !== list {
+            waveID = UUID()
+            waveStarted = false
+            station = DEFAULT_STATION
+            seedTitle = nil
+            batchId = nil
+            queue.removeAll()
+            history.removeAll()
+            activeList = list
+        }
+        listIndex = index
+        play(track: list.tracks[index])
+    }
+
+    private func advanceList(_ list: TrackList) {
+        let nextIndex = listIndex + 1
+        if nextIndex < list.tracks.count {
+            playList(list, from: nextIndex)
+            return
+        }
+        stopItem()
+        phase = .loading
+        let ticket = itemID
+        Task {
+            if list.more { await list.loadMore() }
+            guard itemID == ticket, activeList === list else { return }
+            if nextIndex < list.tracks.count {
+                playList(list, from: nextIndex)
+            } else {
+                elapsed = 0
+                phase = .idle
+                statusLine = list.failure ?? "Конец списка"
+                updateNowPlaying()
+                onTick?()
+            }
+        }
+    }
+
     /// Запуск станции: по умолчанию «Моя волна», либо волна по треку ("track:<id>").
     func startWave(station newStation: String = DEFAULT_STATION, seed: String? = nil) {
-        guard let c = client else { return }
+        guard let c = client, favorites != nil else { return }
+        stopItem()
+        if activeList != nil {
+            activeList = nil
+            current = nil
+            artwork = nil
+            updateNowPlaying()
+        }
+        let ticket = UUID()
+        waveID = ticket
         if newStation != station { waveStarted = false }
         station = newStation
         seedTitle = seed
@@ -389,6 +626,7 @@ final class PlayerModel: ObservableObject {
         Task {
             do {
                 let res = try await c.waveTracks(station: newStation, queueAfter: nil)
+                guard waveID == ticket else { return }
                 batchId = res.batchId
                 queue = res.sequence.map { Track(api: $0.track) }
                 for item in res.sequence where item.liked == true { likedIds.insert(item.track.id.value) }
@@ -396,10 +634,12 @@ final class PlayerModel: ObservableObject {
                 if !waveStarted {
                     waveStarted = true
                     await c.feedback(station: newStation, type: "radioStarted", batchId: batchId)
+                    guard waveID == ticket else { return }
                 }
                 statusLine = ""
                 advance(userSkip: false)
             } catch {
+                guard waveID == ticket else { return }
                 phase = .error(error.localizedDescription)
                 statusLine = error.localizedDescription
                 onTick?()
@@ -417,9 +657,11 @@ final class PlayerModel: ObservableObject {
     func resetToMyWave() { startWave() }
 
     private func topUpQueueIfNeeded() {
-        guard queue.count < 2, let c = client, let lastId = (queue.last ?? current)?.id else { return }
+        guard activeList == nil, queue.count < 2, let c = client,
+              let lastId = (queue.last ?? current)?.id else { return }
+        let ticket = waveID
         Task {
-            if let res = try? await c.waveTracks(station: station, queueAfter: lastId) {
+            if let res = try? await c.waveTracks(station: station, queueAfter: lastId), waveID == ticket {
                 batchId = res.batchId
                 let known = Set(queue.map { $0.id }).union(current.map { [$0.id] } ?? [])
                 queue.append(contentsOf: res.sequence.map { Track(api: $0.track) }.filter { !known.contains($0.id) })
@@ -430,6 +672,8 @@ final class PlayerModel: ObservableObject {
 
     private func advance(userSkip: Bool) {
         guard let c = client else { return }
+        if let list = activeList { advanceList(list); return }
+        guard current != nil || !queue.isEmpty else { return }
         if let cur = current {
             history.append(cur)
             if history.count > 50 { history.removeFirst() }
@@ -442,9 +686,10 @@ final class PlayerModel: ObservableObject {
         guard !queue.isEmpty else {
             phase = .loading
             topUpQueueIfNeeded()
+            let ticket = waveID
             // очередь пополнится асинхронно; повторим через секунду
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, case .loading = self.phase else { return }
+                guard let self, self.waveID == ticket, case .loading = self.phase else { return }
                 if !self.queue.isEmpty { self.advance(userSkip: false) }
                 else { self.phase = .error("Очередь волны пуста"); self.onTick?() }
             }
@@ -454,9 +699,23 @@ final class PlayerModel: ObservableObject {
         topUpQueueIfNeeded()
     }
 
+    private func stopItem() {
+        itemID = UUID()
+        artworkTask?.cancel()
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+            endObserver = nil
+        }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+    }
+
     private func play(track: Track) {
         guard let c = client else { return }
+        stopItem()
+        let ticket = itemID
         phase = .loading
+        statusLine = ""
         current = track
         elapsed = 0
         artwork = nil
@@ -466,23 +725,28 @@ final class PlayerModel: ObservableObject {
         Task {
             do {
                 let url = try await c.directURL(trackId: track.id)
-                guard current?.id == track.id else { return }  // уже переключили
+                guard itemID == ticket else { return }
                 let item = AVPlayerItem(url: url)
-                if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }
                 endObserver = NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
                 ) { [weak self] _ in
-                    Task { @MainActor in self?.advance(userSkip: false) }
+                    Task { @MainActor in
+                        guard let self, self.itemID == ticket else { return }
+                        self.advance(userSkip: false)
+                    }
                 }
                 player.replaceCurrentItem(with: item)
                 player.play()
                 phase = .playing
                 statusLine = ""
-                let bid = batchId
-                let st = station
-                Task { await c.feedback(station: st, type: "trackStarted", batchId: bid, trackId: track.id) }
+                if activeList == nil {
+                    let bid = batchId
+                    let st = station
+                    Task { await c.feedback(station: st, type: "trackStarted", batchId: bid, trackId: track.id) }
+                }
                 updateNowPlaying()
             } catch {
+                guard itemID == ticket else { return }
                 phase = .error(error.localizedDescription)
                 statusLine = error.localizedDescription
             }
@@ -512,8 +776,10 @@ final class PlayerModel: ObservableObject {
         case .paused:
             player.play()
             phase = .playing
-        case .idle, .error:
-            startWave()
+        case .idle:
+            if let list = activeList { playList(list, from: 0) } else { startWave() }
+        case .error:
+            if let list = activeList { playList(list, from: listIndex) } else { startWave() }
         default: break
         }
         updateNowPlaying()
@@ -523,6 +789,11 @@ final class PlayerModel: ObservableObject {
     func next() { advance(userSkip: true) }
 
     func prev() {
+        if let list = activeList {
+            if elapsed > 5 || listIndex == 0 { seek(to: 0) }
+            else { playList(list, from: listIndex - 1) }
+            return
+        }
         // радио не умеет «назад» — берём из своей истории, либо в начало трека
         if elapsed > 5 || history.isEmpty {
             seek(to: 0)
@@ -539,8 +810,11 @@ final class PlayerModel: ObservableObject {
         let newVal = !likedIds.contains(t.id)
         if newVal { likedIds.insert(t.id) } else { likedIds.remove(t.id) }
         Task {
-            do { try await c.setLike(trackId: t.id, liked: newVal) }
-            catch {
+            do {
+                try await c.setLike(trackId: t.id, liked: newVal)
+                if client === c { favorites = TrackList(client: c, source: .favorites) }
+            } catch {
+                guard client === c else { return }
                 // откат, если API не принял
                 if newVal { likedIds.remove(t.id) } else { likedIds.insert(t.id) }
                 statusLine = "Лайк не сохранился: \(error.localizedDescription)"
@@ -554,10 +828,14 @@ final class PlayerModel: ObservableObject {
         let newVal = !dislikedIds.contains(t.id)
         if newVal {
             dislikedIds.insert(t.id)
-            likedIds.remove(t.id)
+            let wasLiked = likedIds.remove(t.id) != nil
             Task {
-                do { try await c.setDislike(trackId: t.id, disliked: true) }
-                catch {
+                do {
+                    try await c.setDislike(trackId: t.id, disliked: true)
+                    if client === c, wasLiked { favorites = TrackList(client: c, source: .favorites) }
+                } catch {
+                    guard client === c else { return }
+                    if wasLiked { likedIds.insert(t.id) }
                     dislikedIds.remove(t.id)
                     statusLine = "Дизлайк не сохранился: \(error.localizedDescription)"
                 }
@@ -722,6 +1000,285 @@ struct HoverIcon: View {
     }
 }
 
+// MARK: - Плейлисты, любимые треки и поиск в меню-баре
+
+struct LibraryView: View {
+    enum Tab: String, CaseIterable {
+        case playlists = "Плейлисты"
+        case favorites = "Любимые"
+        case search = "Поиск"
+
+        var symbol: String {
+            switch self {
+            case .playlists: return "music.note.list"
+            case .favorites: return "heart.fill"
+            case .search: return "magnifyingglass"
+            }
+        }
+    }
+
+    @ObservedObject var model: PlayerModel
+    let favorites: TrackList
+    @State private var tab: Tab?
+    @State private var hovered: Tab?
+    @State private var playlists: [YMPlaylist]?
+    @State private var playlistError: String?
+    @State private var selected: TrackList?
+    @State private var query = ""
+    @State private var results: TrackList?
+    @FocusState private var searching: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider().opacity(0.55)
+            HStack(spacing: 4) {
+                ForEach(Tab.allCases, id: \.self) { item in
+                    Button {
+                        tab = tab == item ? nil : item
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: item.symbol)
+                            Text(item.rawValue)
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.white.opacity(tab == item || hovered == item ? 1 : 0.72))
+                        .frame(maxWidth: .infinity, minHeight: 27)
+                        .background {
+                            if tab == item { Capsule().fill(waveGradient) }
+                            else if hovered == item { Capsule().fill(.white.opacity(0.1)) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovered = $0 ? item : nil }
+                    .help(tab == item ? "Свернуть" : item.rawValue)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            if let tab {
+                VStack(spacing: 6) {
+                    switch tab {
+                    case .playlists:
+                        if let selected {
+                            HStack(spacing: 3) {
+                                HoverIcon(symbol: "chevron.left", size: 12, help: "Все плейлисты") {
+                                    self.selected = nil
+                                }
+                                heading(selected.title)
+                            }
+                            songs(selected)
+                        } else {
+                            heading("Мои плейлисты")
+                            playlistRows
+                        }
+                    case .favorites:
+                        heading("Мне нравится")
+                        songs(favorites)
+                    case .search:
+                        searchField
+                        if let results { songs(results) }
+                        else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            message("Введите название трека или имя исполнителя")
+                        } else { spinner }
+                    }
+                }
+                .frame(height: 262, alignment: .top)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: tab) { _ in
+            DispatchQueue.main.async { model.onTick?() }
+        }
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
+            .padding(.leading, 6)
+    }
+
+    private var spinner: some View {
+        ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func message(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundColor(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var playlistRows: some View {
+        Group {
+            if let playlists {
+                if playlists.isEmpty {
+                    message("Плейлистов пока нет")
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(playlists) { playlist in
+                                Button {
+                                    selected = TrackList(client: favorites.client, source: .playlist(playlist))
+                                } label: {
+                                    HStack(spacing: 9) {
+                                        Image(systemName: "music.note.list")
+                                            .foregroundStyle(waveGradient)
+                                            .frame(width: 28, height: 28)
+                                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                                        Text(playlist.name).lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if let count = playlist.trackCount {
+                                            Text(String(count)).foregroundColor(.secondary).monospacedDigit()
+                                        }
+                                        Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                }
+                                .buttonStyle(LibraryRowStyle())
+                                .help(playlist.name)
+                            }
+                        }
+                    }
+                }
+            } else if let playlistError {
+                VStack {
+                    message(playlistError)
+                    Button("Повторить") { self.playlistError = nil }
+                }
+            } else {
+                spinner.task {
+                    do {
+                        let items = try await favorites.client.playlists()
+                        if !Task.isCancelled { playlists = items }
+                    } catch {
+                        if !Task.isCancelled { playlistError = error.localizedDescription }
+                    }
+                }
+            }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+            TextField("Трек или исполнитель", text: $query)
+                .textFieldStyle(.plain)
+                .focused($searching)
+                .onAppear { searching = true }
+            if !query.isEmpty {
+                HoverIcon(symbol: "xmark.circle.fill", size: 11, help: "Очистить") {
+                    query = ""
+                    searching = true
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .task(id: query) {
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let results, case .search(let old) = results.source, old == text { return }
+            results = nil
+            guard !text.isEmpty else { return }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            results = TrackList(client: favorites.client, source: .search(text))
+        }
+    }
+
+    private func songs(_ list: TrackList) -> some View {
+        TrackRows(model: model, list: list).id(list.id)
+    }
+}
+
+struct LibraryRowStyle: ButtonStyle {
+    var active = false
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(configuration.isPressed ? 0.2 : active ? 0.14 : hovered ? 0.08 : 0),
+                        in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+    }
+}
+
+struct TrackRows: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var list: TrackList
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 2) {
+                ForEach(list.tracks.indices, id: \.self) { index in
+                    row(list.tracks[index], index: index)
+                }
+                if let failure = list.failure {
+                    Text(failure).font(.caption).foregroundColor(.secondary).lineLimit(3)
+                    Button("Повторить") { Task { await list.loadMore() } }
+                } else if list.more {
+                    ProgressView().controlSize(.small).padding(10)
+                        .task(id: list.tracks.count) { await list.loadMore() }
+                } else if list.tracks.isEmpty {
+                    Text(emptyText).font(.system(size: 12)).foregroundColor(.secondary).padding(.top, 80)
+                }
+            }
+        }
+    }
+
+    private var emptyText: String {
+        switch list.source {
+        case .search: return "Треки не найдены"
+        case .favorites: return "Пока нет любимых треков"
+        case .playlist: return "В плейлисте нет доступных треков"
+        }
+    }
+
+    private func row(_ track: Track, index: Int) -> some View {
+        let active = model.activeList === list && model.listIndex == index
+        return Button {
+            if active, model.isPlaying { model.togglePlay() }
+            else if active, case .paused = model.phase { model.togglePlay() }
+            else { model.playList(list, from: index) }
+        } label: {
+            HStack(spacing: 9) {
+                AsyncImage(url: track.coverURL(size: 100)) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Color.white.opacity(0.08).overlay(Image(systemName: "music.note").font(.caption))
+                }
+                .frame(width: 32, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title).font(.system(size: 12, weight: .medium))
+                    Text(track.artist).font(.system(size: 11)).foregroundColor(.secondary)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 4)
+                if active {
+                    Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.caption).foregroundStyle(waveGradient)
+                }
+                Text(fmtTime(track.durationSec))
+                    .font(.system(size: 10).monospacedDigit()).foregroundColor(.secondary)
+            }
+        }
+        .buttonStyle(LibraryRowStyle(active: active))
+        .help("\(track.artist) — \(track.title)")
+    }
+}
+
 struct PlayerView: View {
     @ObservedObject var model: PlayerModel
     var isPinned: Bool
@@ -731,7 +1288,13 @@ struct PlayerView: View {
     var body: some View {
         Group {
             if model.hasToken {
-                if model.current == nil { idleBody } else { playerBody }
+                VStack(spacing: 0) {
+                    if model.current == nil { idleBody } else { playerBody }
+                    if let favorites = model.favorites {
+                        LibraryView(model: model, favorites: favorites)
+                            .id(ObjectIdentifier(favorites.client))
+                    }
+                }
             } else {
                 TokenView(model: model)
             }
@@ -842,7 +1405,12 @@ struct PlayerView: View {
                             .foregroundColor(.white.opacity(0.4))
                             .lineLimit(1)
                     }
-                    if model.isTrackStation {
+                    if let list = model.activeList {
+                        Text(list.title)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(Color(red: 0.95, green: 0.45, blue: 0.75))
+                            .lineLimit(1)
+                    } else if model.isTrackStation {
                         Text("волна по треку" + (model.seedTitle.map { ": \($0)" } ?? ""))
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundColor(Color(red: 0.95, green: 0.45, blue: 0.75))
@@ -854,6 +1422,15 @@ struct PlayerView: View {
 
             progressRow
             controlsRow
+
+            if model.activeList != nil {
+                Button(action: model.resetToMyWave) {
+                    Label("Вернуться к Моей волне", systemImage: "waveform")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+            }
 
             if !model.statusLine.isEmpty {
                 Text(model.statusLine)
@@ -1182,13 +1759,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         btn.title = text
         btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)" }
-            ?? (model.hasToken ? "MyWaveBar" : "MyWaveBar — нужен токен (клик)")
+            ?? (model.hasToken ? "MyWaveBar Library" : "MyWaveBar Library — нужен токен (клик)")
 
         // окна подстраиваем под высоту контента (token-view ↔ плеер)
         if let p = panel, p.isVisible, let cv = p.contentView {
             let fit = cv.fittingSize
             if fit.height > 10, abs(cv.frame.height - fit.height) > 2 {
+                let top = p.frame.maxY
                 p.setContentSize(fit)
+                let bottom = p.screen?.visibleFrame.minY ?? p.frame.minY
+                p.setFrameOrigin(NSPoint(x: p.frame.minX, y: max(bottom, top - p.frame.height)))
             }
         }
         if let a = anchored, a.isVisible, let cv = a.contentView {
@@ -1407,7 +1987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func alertInfo(_ text: String) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = "MyWaveBar"
+        a.messageText = "MyWaveBar Library"
         a.informativeText = text
         a.runModal()
     }
@@ -1417,7 +1997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showMenu() {
         closeAnchored()
         let menu = NSMenu()
-        let waveTitle = model.current == nil ? "▶ Запустить Мою волну" : "↻ Перезапустить волну"
+        let waveTitle = model.current == nil || model.activeList != nil ? "▶ Запустить Мою волну" : "↻ Перезапустить волну"
         menu.addItem(withTitle: waveTitle, action: #selector(menuWave), keyEquivalent: "").target = self
         if model.current != nil {
             menu.addItem(withTitle: "Открыть в браузере",
@@ -1454,7 +2034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menu.addItem(withTitle: "Проверить обновления…",
                          action: #selector(menuCheckUpdates), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: "MyWaveBar v\(APP_VERSION)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "MyWaveBar Library v\(APP_VERSION)", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         statusItem.menu = menu

@@ -1,16 +1,24 @@
 <p align="center"><img src="assets/icon-1024.png" width="128" alt="MyWaveBar icon"></p>
 
-# MyWaveBar
+# MyWaveBar Library
 
-[![build](https://github.com/meduzkin/mywavebar/actions/workflows/build.yml/badge.svg)](https://github.com/meduzkin/mywavebar/actions/workflows/build.yml)
+[Download for macOS · Apple Silicon and Intel](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Library.app.zip) · [Releases](https://github.com/westakofgit/mywavebar/releases)
 
-> Compact macOS menu-bar player for Yandex Music «Моя волна» (My Wave). One Swift file, zero dependencies, universal binary (Apple Silicon + Intel).
+This fork of [MyWaveBar by meduzkin](https://github.com/meduzkin/mywavebar) adds Yandex Music playlists, liked tracks and search to the macOS menu bar. You can install it alongside the original.
 
 🇷🇺 [Русская версия](README.ru.md)
 
-![MyWaveBar demo](docs/demo.gif)
+## Library and search
 
-A tiny native player that lives in your menu bar:
+Click the menu bar icon and choose a tab below the playback controls. Click the selected tab again to collapse the list.
+
+- **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
+- **Любимые** loads your liked tracks in library order, one batch at a time.
+- **Поиск** searches the catalog for tracks by title or artist as you type.
+
+Playback continues in order when you close the menu or browse another tab. The player stops at the end of the list. Click **Вернуться к Моей волне** to resume personal recommendations.
+
+## Controls
 
 - **Menu bar**: play state icon + elapsed time (compact by default; track title optional via right-click menu).
 - **Left click** — dark popover: blurred cover-art background, artwork, seekable progress bar, prev / play / next, like ❤️ / dislike 👎 (dislike also skips), volume.
@@ -19,8 +27,8 @@ A tiny native player that lives in your menu bar:
 - **Pin button** — detaches the popover into a floating always-on-top desktop widget (position is remembered; closing it re-docks to the menu bar).
 - **Right click** — menu: restart wave, pin/unpin, tray display mode, launch at login, change token, quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
-- Sends rotor feedback (`trackStarted` / `skip` / `trackFinished`), so your wave adapts exactly like in the official client.
-- **Self-updating** — checks GitHub Releases every 6 hours; one click in the right-click menu downloads the new version, swaps the bundle and relaunches.
+- The player sends radio feedback only while playing a station.
+- **Updates** come from this fork's GitHub releases. The player looks for updates every six hours and offers them in the right-click menu.
 
 UI language is Russian (so is the target audience of Yandex Music).
 
@@ -28,32 +36,32 @@ UI language is Russian (so is the target audience of Yandex Music).
 
 Requires macOS 13+ and an active Yandex Plus subscription.
 
+1. [Download the ZIP](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Library.app.zip) and unzip it.
+2. Move **MyWaveBar Library.app** to Applications and open it. Look for its icon in the menu bar.
+3. If prompted, follow the sign-in instructions in the player. You can close the browser tab after authorization.
+
+The app has an ad-hoc signature without an Apple Developer ID. macOS may block the first launch. If you trust the source, use **Open Anyway** under System Settings → Privacy & Security.
+
 Build from source (needs only Xcode Command Line Tools):
 
 ```bash
-git clone https://github.com/meduzkin/mywavebar.git
+git clone https://github.com/westakofgit/mywavebar.git
 cd mywavebar
 ./build.sh                      # universal arm64+x86_64 binary + .app bundle
-open MyWaveBar.app
-```
-
-Or grab `MyWaveBar.app.zip` from [Releases](https://github.com/meduzkin/mywavebar/releases), unzip and run. The bundle is ad-hoc signed (no Apple Developer ID), so Gatekeeper will block the first launch of a browser download: open it once, dismiss the warning, then System Settings → Privacy & Security → **Open Anyway** (on macOS 14 and older, right-click → Open also works). Or just clear the quarantine flag instead:
-
-```bash
-xattr -dr com.apple.quarantine MyWaveBar.app
+open "MyWaveBar Library.app"
 ```
 
 Autostart: right-click the menu-bar icon → «Запускать при входе» (registers a native Login Item via `SMAppService`).
 
 ## Token
 
-The app talks to the (unofficial) Yandex Music API with your account's OAuth token. On first launch it shows a built-in instruction: a button opens the Yandex OAuth page — confirm access, copy `access_token=…` from the address bar, paste it into the field. The token is stored in `~/.config/ymdl/token` (mode 600).
+Use your own Yandex Music OAuth token. Paste it only into the app. MyWaveBar Library saves it in `~/.config/ymdl/token` (mode 600). The original MyWaveBar and ymdl share this file, so changing the saved token also affects those apps.
 
 Lookup order: `$YANDEX_MUSIC_TOKEN` → `~/.config/ymdl/token` → `~/.secrets/yandex-music`.
 
 ## How it works
 
-Pure Swift, no third-party libraries. The rotor API (`user:onyourwave` station, or `track:<id>` for track radio) supplies the queue, `download-info` + an MD5-signed URL yields a direct 320 kbps mp3 stream, AVPlayer plays it. Likes and dislikes go through the regular library endpoints. ~1400 lines in a single `main.swift`.
+The player uses Swift and AVPlayer. My Wave gets its queue from the Rotor API. Library playback and search use the unofficial Yandex Music API and keep the order of the selected list.
 
 ## Disclaimer
 

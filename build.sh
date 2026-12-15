@@ -18,4 +18,4 @@ file "$OUT"
 ./package-app.sh
 
 echo "run:   ./$OUT              (bare binary, dev mode)"
-echo "       open MyWaveBar.app  (bundle)"
+echo '       open "MyWaveBar Library.app"  (bundle)'
