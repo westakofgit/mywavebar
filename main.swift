@@ -17,7 +17,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.15.1"
+let APP_VERSION = "0.16.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -1064,6 +1064,10 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var activeList: TrackList?
     @Published private(set) var listIndex = 0
     @Published private(set) var startingList: TrackList?
+    // Режим общий, а порядок индексов принадлежит только текущему списку.
+    @Published private(set) var shuffleEnabled = UserDefaults.standard.bool(forKey: "shuffleEnabled") {
+        didSet { UserDefaults.standard.set(shuffleEnabled, forKey: "shuffleEnabled") }
+    }
     @Published private(set) var shuffledOrder: [Int]?
     @Published var autoplaySimilar = UserDefaults.standard.object(forKey: "autoplaySimilar") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoplaySimilar, forKey: "autoplaySimilar") }
@@ -1261,9 +1265,16 @@ final class PlayerModel: ObservableObject {
             let list = TrackList(client: c, snapshot: saved)
             activeList = list
             listIndex = state.index
-            if let order = state.shuffledOrder, order.count == list.tracks.count,
-               Set(order) == Set(list.tracks.indices) {
-                installShuffle(order, for: list, through: state.shuffleThrough)
+            if UserDefaults.standard.object(forKey: "shuffleEnabled") == nil, state.shuffledOrder != nil {
+                shuffleEnabled = true
+            }
+            if shuffleEnabled {
+                if let order = state.shuffledOrder, order.count == list.tracks.count,
+                   Set(order) == Set(list.tracks.indices) {
+                    installShuffle(order, for: list, through: state.shuffleThrough)
+                } else {
+                    shuffleFromCurrent(in: list)
+                }
             }
         } else {
             station = state.station
@@ -1481,10 +1492,9 @@ final class PlayerModel: ObservableObject {
                 statusLine = list.failure ?? "Нет доступных треков"
                 return
             }
-            clearShuffle()
-            let first = shuffled ? (list.tracks.indices.randomElement() ?? 0) : 0
-            playList(list, from: first)
-            if shuffled { toggleShuffle() }
+            if shuffled { shuffleEnabled = true }
+            let first = shuffleEnabled ? (list.tracks.indices.randomElement() ?? 0) : 0
+            playList(list, from: first, restartOrder: true)
         }
     }
 
@@ -1495,13 +1505,34 @@ final class PlayerModel: ObservableObject {
     }
 
     func toggleShuffle() {
-        guard let list = activeList else { return }
-        if shuffledOrder != nil { clearShuffle(); savePlayback(); return }
-        // Перемешиваем индексы, чтобы не менять сам плейлист и не прерывать песню.
-        let order = [listIndex] + list.tracks.indices.filter { $0 != listIndex }.shuffled()
-        installShuffle(order, for: list, through: 0)
+        shuffleEnabled.toggle()
+        if shuffleEnabled, let list = activeList {
+            shuffleFromCurrent(in: list)
+            if list.more { Task { await list.loadMore() } }
+        } else {
+            // В перемешанной очереди «Играть следующим» меняет порядок индексов.
+            // При возврате к обычному порядку оставляем эти песни сразу за текущей.
+            if let list = activeList, let order = shuffledOrder, let position = order.firstIndex(of: listIndex) {
+                let pending = order.dropFirst(position + 1).prefix { list.tracks[$0].requestedNext == true }
+                if !pending.isEmpty {
+                    var copy = list
+                    var sequential: [Int]?
+                    for index in pending.reversed() {
+                        copy = copy.insertingNext(list.tracks[index], after: listIndex, order: &sequential)
+                    }
+                    activeList = copy
+                }
+            }
+            clearShuffle()
+        }
         savePlayback()
-        if list.more { Task { await list.loadMore() } }
+    }
+
+    private func shuffleFromCurrent(in list: TrackList) {
+        // Сохраняем текущую песню и всё, что явно поставили следующим.
+        let front = searchQueue(list)
+        let remaining = list.tracks.indices.filter { !front.contains($0) }.shuffled()
+        installShuffle(Array(front) + remaining, for: list, through: front.count - 1)
     }
 
     private func installShuffle(_ indices: [Int], for list: TrackList, through position: Int) {
@@ -1526,7 +1557,7 @@ final class PlayerModel: ObservableObject {
         return list.tracks.indices.contains(next) ? next : nil
     }
 
-    func playList(_ list: TrackList, from index: Int) {
+    func playList(_ list: TrackList, from index: Int, restartOrder: Bool = false) {
         guard client === list.client, list.tracks.indices.contains(index) else { return }
         startingList = nil
         if activeList !== list {
@@ -1541,6 +1572,9 @@ final class PlayerModel: ObservableObject {
             activeList = list
         }
         listIndex = index
+        if shuffleEnabled && (restartOrder || shuffledOrder == nil) {
+            shuffleFromCurrent(in: list)
+        }
         if let position = shuffledOrder?.firstIndex(of: index) {
             shuffleThrough = max(shuffleThrough, position)
             if list.more { Task { await list.loadMore() } }
@@ -1713,7 +1747,11 @@ final class PlayerModel: ObservableObject {
             }
             return
         }
-        play(track: queue.removeFirst())
+        // В волне выбираем из полученных рекомендаций. Ручная очередь и возврат назад имеют приоритет.
+        let random = shuffleEnabled && !queue[0].queuedInRadio && queue[0].requestedNext != true
+        var next = queue.remove(at: random ? Int.random(in: queue.indices) : 0)
+        next.requestedNext = nil
+        play(track: next)
         topUpQueueIfNeeded()
     }
 
@@ -1816,7 +1854,7 @@ final class PlayerModel: ObservableObject {
                 phase = .playing
             }
         case .idle:
-            if let list = activeList { startList(list, shuffled: shuffledOrder != nil) } else { startWave() }
+            if let list = activeList { startList(list) } else { startWave() }
         case .error:
             if let current, elapsed > 0 { play(track: current, at: elapsed) }
             else if let list = activeList { playList(list, from: listIndex) }
@@ -1841,7 +1879,10 @@ final class PlayerModel: ObservableObject {
             return
         }
         if let t = history.popLast() {
-            queue.insert(contentsOf: current.map { [$0] } ?? [], at: 0)
+            if var forward = current {
+                forward.requestedNext = true
+                queue.insert(forward, at: 0)
+            }
             play(track: t)
         }
     }
@@ -1906,9 +1947,15 @@ final class PlayerModel: ObservableObject {
     func setVolume(_ v: Float) {
         let level = min(1, max(0, v))
         guard level != volume else { return }
+        if level == 0 { UserDefaults.standard.set(volume, forKey: "unmutedVolume") }
         volume = level
         player.volume = level
         UserDefaults.standard.set(level, forKey: "volume")
+    }
+
+    func toggleMute() {
+        let previous = UserDefaults.standard.float(forKey: "unmutedVolume")
+        setVolume(volume > 0 ? 0 : (previous > 0 ? previous : 0.8))
     }
 
     // MARK: tick / now playing
@@ -2335,6 +2382,7 @@ struct LibraryView: View {
                     Spacer(minLength: 0)
                     Button {
                         model.destinations.removeAll()
+                        if item == .playlists { selected = nil }
                         section = active ? "" : item.rawValue
                     } label: {
                         VStack(spacing: 3) {
@@ -2359,7 +2407,9 @@ struct LibraryView: View {
                 }
             }
             .padding(8)
-            MusicPinStrip(model: model)
+            if tab == .playlists, selected == nil, model.destinations.isEmpty {
+                MusicPinStrip(model: model)
+            }
             if let destination = model.destinations.last {
                 quickPage(destination)
                     .frame(height: model.libraryHeight, alignment: .top)
@@ -2444,6 +2494,9 @@ struct LibraryView: View {
             DispatchQueue.main.async { model.onTick?() }
         }
         .onChange(of: model.destinations.count) { _ in
+            DispatchQueue.main.async { model.onTick?() }
+        }
+        .onChange(of: selected?.id) { _ in
             DispatchQueue.main.async { model.onTick?() }
         }
         .onChange(of: model.playlistRevision) { _ in
@@ -2660,6 +2713,28 @@ struct PlaylistPicker: View {
     }
 }
 
+struct ShuffleButton: View {
+    @ObservedObject var model: PlayerModel
+    var size: CGFloat = 15
+    var startShuffled: (() -> Void)? = nil
+
+    var body: some View {
+        let on = model.shuffleEnabled
+        let enable = startShuffled == nil ? "Включить перемешивание" : "Слушать вперемешку"
+        HoverIcon(
+            symbol: "shuffle", size: size,
+            color: on ? Color(red: 1, green: 0.4, blue: 0.67) : .white,
+            idleOpacity: on ? 1 : 0.5,
+            help: on ? "Выключить перемешивание" : enable
+        ) {
+            if !on, let startShuffled { startShuffled() }
+            else { model.toggleShuffle() }
+        }
+        .accessibilityLabel("Перемешивание")
+        .accessibilityValue(on ? "Включено" : "Выключено")
+    }
+}
+
 struct ListActions: View {
     @ObservedObject var model: PlayerModel
     let list: TrackList
@@ -2669,10 +2744,10 @@ struct ListActions: View {
             if model.startingList === list {
                 ProgressView().controlSize(.small)
             } else {
-                HoverIcon(symbol: "play.fill", size: 12, help: "Слушать с начала") {
+                HoverIcon(symbol: "play.fill", size: 12, help: model.shuffleEnabled ? "Слушать вперемешку" : "Слушать с начала") {
                     model.startList(list)
                 }
-                HoverIcon(symbol: "shuffle", size: 13, help: "Слушать вперемешку") {
+                ShuffleButton(model: model, size: 13) {
                     model.startList(list, shuffled: true)
                 }
             }
@@ -2728,7 +2803,7 @@ struct ArtistDetail: View {
                             .background(waveGradient, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    HoverIcon(symbol: "shuffle", size: 15, help: "Перемешать все песни исполнителя") {
+                    ShuffleButton(model: model) {
                         opened = allSongs
                         model.startList(allSongs, shuffled: true)
                     }
@@ -3213,7 +3288,7 @@ struct TrackRows: View {
         return Button {
             if active, model.isPlaying { model.togglePlay() }
             else if active, case .paused = model.phase { model.togglePlay() }
-            else { model.playList(list, from: index) }
+            else { model.playList(list, from: index, restartOrder: !showingQueue) }
         } label: {
             HStack(spacing: 9) {
                 Color.clear.frame(width: 32, height: 32)
@@ -3260,6 +3335,7 @@ struct PlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playHovering = false
     @State private var coverHovering = false
+    @State private var albumHovering = false
     @State private var volumeHovering = false
     @State private var editingVolume = false
     @State private var backdrop: NSImage?
@@ -3283,6 +3359,9 @@ struct PlayerView: View {
         }
         .frame(width: Self.panelWidth)
         .background(backgroundLayer)
+        .overlay(alignment: .topTrailing) {
+            if model.hasToken { volumeControl.padding(6) }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .environment(\.colorScheme, .dark)
         .onChange(of: section) { value in
@@ -3368,6 +3447,7 @@ struct PlayerView: View {
         .padding(.vertical, 22)
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity)
+        .overlay(alignment: .topLeading) { ShuffleButton(model: model).padding(6) }
     }
 
     // MARK: играем
@@ -3393,28 +3473,49 @@ struct PlayerView: View {
                 }
                 .contentShape(Rectangle())
                 .onHover { coverHovering = $0 }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(track.title)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .lineLimit(2)
-                            .help(track.title)
-                        ArtistLinks(model: model, track: track)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.white.opacity(0.64))
+                .overlay(alignment: .bottomTrailing) {
+                    if let list = model.activeList {
+                        queueButton(list)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            .padding(4)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    trackActions
                 }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    ArtistLinks(model: model, track: track)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.84))
+                        .padding(.trailing, 24)
+                    if !track.album.isEmpty {
+                        Button {
+                            if let album = track.linkedAlbum { model.openAlbum(album) }
+                        } label: {
+                            Text(track.album)
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.62))
+                                .lineLimit(1)
+                                .underline(albumHovering && track.albumId != nil)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(track.albumId == nil)
+                        .onHover { albumHovering = $0 }
+                        .help(track.albumId == nil ? track.album : "Открыть альбом «\(track.album)»")
+                    }
+                    Text(track.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                        .help(track.title)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 84)
             }
             .contentShape(Rectangle())
             .contextMenu { TrackMenu(model: model, track: track) }
 
-            progressRow
+            Divider().opacity(0.18)
             controlsRow
+            progressRow
 
             if !model.statusLine.isEmpty {
                 Text(model.statusLine)
@@ -3471,107 +3572,105 @@ struct PlayerView: View {
         }
     }
 
-    private var trackActions: some View {
+    private var controlsRow: some View {
         let accent = Color(red: 1, green: 0.4, blue: 0.67)
         let stationName = model.seedTitle.map { "Волна по треку «\($0)»" } ?? "Волна по треку"
-        return HStack(spacing: 8) {
+        return HStack(spacing: 0) {
             HoverIcon(
-                symbol: model.currentLiked ? "heart.fill" : "heart", size: 13,
-                color: model.currentLiked ? accent : .white, idleOpacity: model.currentLiked ? 1 : 0.6,
-                help: "Лайк"
-            ) {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
-            }
-            HoverIcon(
-                symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown", size: 13,
+                symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown", size: 14,
                 color: model.currentDisliked ? .orange : .white, idleOpacity: model.currentDisliked ? 1 : 0.6,
                 help: "Дизлайк (трек скипнется и больше не появится)"
             ) { model.toggleDislike() }
+            .frame(maxWidth: .infinity)
+
+            ShuffleButton(model: model).frame(maxWidth: .infinity)
+            HoverIcon(symbol: "backward.fill", size: 15, help: "Назад") { model.prev() }
+                .frame(maxWidth: .infinity)
+            playButton.frame(maxWidth: .infinity)
+            HoverIcon(symbol: "forward.fill", size: 15, disabled: !model.hasToken, help: "Дальше") { model.next() }
+                .frame(maxWidth: .infinity)
+
             HoverIcon(
-                symbol: "dot.radiowaves.left.and.right", size: 13,
+                symbol: "dot.radiowaves.left.and.right", size: 14,
                 color: model.isTrackStation ? accent : .white, idleOpacity: model.isTrackStation ? 1 : 0.6,
                 help: model.isTrackStation ? "\(stationName)\nВернуться к Моей волне" : "Запустить волну по этому треку"
             ) {
                 if model.isTrackStation { model.resetToMyWave() }
                 else { model.startWaveFromCurrent() }
             }
-            Spacer(minLength: 0)
-            volumeControl
+            .frame(maxWidth: .infinity)
+
+            HoverIcon(
+                symbol: model.currentLiked ? "heart.fill" : "heart", size: 15,
+                color: model.currentLiked ? accent : .white, idleOpacity: model.currentLiked ? 1 : 0.6,
+                help: "Лайк"
+            ) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
+            }
+            .frame(maxWidth: .infinity)
         }
     }
 
-    private var controlsRow: some View {
-        HStack(spacing: 18) {
-            HoverIcon(symbol: "backward.fill", size: 15, help: "Назад") { model.prev() }
-            playButton
-            HoverIcon(symbol: "forward.fill", size: 15, disabled: !model.hasToken, help: "Дальше") { model.next() }
-        }
-        .frame(maxWidth: .infinity)
-        .overlay(alignment: .leading) {
-            if model.activeList != nil {
-                HoverIcon(symbol: "shuffle", size: 12,
-                          color: model.shuffledOrder == nil ? .white : Color(red: 1, green: 0.4, blue: 0.67),
-                          idleOpacity: model.shuffledOrder == nil ? 0.6 : 1,
-                          help: model.shuffledOrder == nil ? "Перемешать очередь" : "Играть по порядку") {
-                    model.toggleShuffle()
-                }
+    private func queueButton(_ list: TrackList) -> some View {
+        let expanded = section == "queue" && model.destinations.isEmpty
+        let label = expanded ? "Скрыть очередь «\(list.title)»" : "Показать очередь «\(list.title)»"
+        return Button {
+            model.destinations.removeAll()
+            section = expanded ? "" : "queue"
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "list.bullet").font(.system(size: 11, weight: .semibold))
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
             }
+            .foregroundColor(expanded ? Color(red: 1, green: 0.4, blue: 0.67) : .white.opacity(0.9))
+            .frame(width: 32, height: 22)
+            .contentShape(Rectangle())
         }
-        .overlay(alignment: .trailing) {
-            if let list = model.activeList {
-                let expanded = section == "queue" && model.destinations.isEmpty
-                let label = expanded ? "Скрыть очередь «\(list.title)»" : "Показать очередь «\(list.title)»"
-                Button {
-                    model.destinations.removeAll()
-                    section = expanded ? "" : "queue"
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "list.bullet").font(.system(size: 12, weight: .semibold))
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                    }
-                    .foregroundColor(expanded ? Color(red: 1, green: 0.4, blue: 0.67) : .white.opacity(0.6))
-                    .frame(width: 32, height: 24)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(label)
-                .accessibilityLabel(label)
-            }
-        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
     }
 
     private var volumeControl: some View {
         let active = volumeHovering || editingVolume
         return HStack(spacing: 4) {
-            Image(systemName: volumeSymbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white.opacity(active ? 1 : 0.6))
-                .scaleEffect(active ? 1.1 : 1)
-                .frame(width: 24, height: 24)
-            BarSlider(
-                value: Binding(
-                    get: { Double(model.volume) },
-                    set: { model.setVolume(Float($0)) }
-                ),
-                total: 1,
-                onEditingChanged: { editingVolume = $0 }
-            )
-            .frame(width: 72)
-        }
-        .contentShape(Rectangle())
-        .onHover { volumeHovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: active)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Громкость плеера")
-        .accessibilityValue("\(Int((model.volume * 100).rounded()))%")
-        .accessibilityAdjustableAction { direction in
-            switch direction {
-            case .increment: model.setVolume(model.volume + 0.05)
-            case .decrement: model.setVolume(model.volume - 0.05)
-            @unknown default: break
+            if active {
+                BarSlider(
+                    value: Binding(
+                        get: { Double(model.volume) },
+                        set: { model.setVolume(Float($0)) }
+                    ),
+                    total: 1,
+                    onEditingChanged: { editingVolume = $0 }
+                )
+                .frame(width: 76)
+                .padding(.leading, 10)
+                .transition(.opacity)
+            }
+            Button(action: model.toggleMute) {
+                Image(systemName: volumeSymbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(active ? 1 : 0.65))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(model.volume == 0 ? "Включить звук" : "Выключить звук")
+            .accessibilityLabel("Громкость плеера")
+            .accessibilityValue("\(Int((model.volume * 100).rounded()))%")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: model.setVolume(model.volume + 0.05)
+                case .decrement: model.setVolume(model.volume - 0.05)
+                @unknown default: break
+                }
             }
         }
+        .background(.black.opacity(active ? 0.85 : 0), in: Capsule())
+        .contentShape(Rectangle())
+        .onHover { volumeHovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
     }
 
     private var playButton: some View {
@@ -3598,7 +3697,7 @@ struct PlayerView: View {
     }
 
     private var volumeSymbol: String {
-        if model.volume < 0.01 { return "speaker.slash.fill" }
+        if model.volume == 0 { return "speaker.slash.fill" }
         if model.volume < 0.5 { return "speaker.wave.1.fill" }
         return "speaker.wave.2.fill"
     }

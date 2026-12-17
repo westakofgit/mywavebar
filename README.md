@@ -19,15 +19,17 @@ Click the menu bar icon and choose a tab below the playback controls. Click the 
 
 Click the heart next to an artist or playlist in search, in your library or on its page to save it to your Yandex Music favorites. Click again to remove the favorite. Your own playlists stay in **Плейлисты**. Removing a favorite keeps all tracks and your current queue intact.
 
-Shuffle in a list header starts playback with a random track. While playing a list, the shuffle button to the left of Previous changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
+**Shuffle** is the second button from the left in the player. Pink means on and translucent means off. Click again to restore normal order without restarting the current song. The setting persists across lists and app launches.
 
-Click the list icon with a chevron to the right of Next to show or hide the queue. Hover to see the list name. The app remembers whether the queue was open.
+With shuffle on, press ▶ to start a list at random or pick a specific track to hear it first. Subsequent tracks play in random order. On radio, the player picks from the recommendations received from Yandex. Play Next takes priority. The shuffle button in a list header can enable shuffle and start that list in one click.
+
+Click the list icon with a chevron in the lower right corner of the artwork to show or hide the queue. Hover to see the list name. The app remembers whether the queue was open.
 
 To resize the player, open any list and drag the handle along the bottom edge. The app remembers the list height (180–620 points) across launches and temporarily limits it to the space available on your display.
 
 ## Pinned music
 
-Artists, albums and playlists pinned in Yandex Music appear directly below the player tabs. Thumbnails follow your Yandex Music order from left to right and wrap onto new rows. The grid stays hidden when empty.
+Artists, albums and playlists pinned in Yandex Music appear only at the top of the main **Плейлисты** page, above your playlists. Thumbnails follow your Yandex Music order from left to right and wrap onto new rows. The grid stays hidden when empty.
 
 - Click the pin beside an artist, album or playlist title on its page. Click again to unpin. Changes are saved to Yandex Music independently of favorites.
 - Hover over a thumbnail to enlarge it and see the name. Click to open its page while the current song continues. Right-click to start playback or choose **Открепить** to unpin it.
@@ -53,8 +55,8 @@ Each account has a separate local file in `~/Library/Application Support/io.gith
 
 ## What plays next
 
-- Select a track directly in search results to start a radio station based on that song after it ends. Songs queued with **Играть следующим** play before radio starts.
-- Open an album, even from search, and select track three to hear track four next. Albums, playlists, favorites and artist track lists play to the end before radio starts from the final song.
+- With shuffle off, select a track directly in search results to start a radio station based on that song after it ends. Songs queued with **Играть следующим** play before radio starts.
+- With shuffle off, open an album, even from search, and select track three to hear track four next. Albums, playlists, favorites and artist track lists play to the end before radio starts from the final song.
 - Shuffle plays through the shuffled queue first, including in search. Closing the menu or switching tabs keeps playback going.
 
 To turn off autoplay, right-click the menu bar icon and uncheck **Включать похожие треки**. Search will continue with the next result and playback will stop at the end of a list. The app remembers your choice.
@@ -64,11 +66,11 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 - **Menu bar** shows ▶ when paused. During playback the four bars show bass, low mids, mids and treble from left to right. The player analyzes the current track locally without microphone access. Enabling Reduce Motion in macOS keeps the icon still.
 - Hover over the menu bar icon for the track title and time. **Scroll** to change player volume in 5% steps, or smoothly on a trackpad. **Middle-click** to pause or resume.
 - Right-click the player icon to toggle **Обложка в строке меню** (artwork) and **Название трека в строке меню** (track title) independently. Both appear to the left of the playback indicator. Artwork is on by default and the title is off. Both preferences are saved.
-- **Left-click** to open the player. The title and artists appear to the right of the artwork. Long titles wrap to two lines. Hover over a title to read it in full.
-- Like, Dislike, Track Radio and the volume slider sit below the artist names. Disliking a song skips it.
-- The seek bar spans the player below the artwork. Hover over it to preview the time at the pointer. Previous, Play and Next sit together in the center below the bar.
+- **Left-click** to open the player. Artists, album and track title appear to the right of the artwork. Click an artist or album name to open its page.
+- Hover over the speaker in the top right corner to reveal the volume slider. Click the speaker to mute and click again to restore the previous volume.
+- The buttons below the artwork are Dislike, Shuffle, Previous, Play or Pause, Next, Track Radio and Like. Disliking a song skips it. Hover over the seek bar below the buttons to preview the time at the pointer.
 - **Моя волна** to the left of the tabs starts your personal station or resumes it if paused.
-- **Track radio** starts a station based on the current track. Click the radio icon next to Dislike, then click again to return to My Wave.
+- **Track radio** starts a station based on the current track. Click the radio icon next to Like, then click again to return to My Wave.
 - Hover over the artwork and click **↗** to open the current song on music.yandex.ru in your browser and pause local playback. Click the artwork itself to browse the album in the player.
 - **Right-click** the menu bar icon for track actions, display preferences, launch at login, token settings and Quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
