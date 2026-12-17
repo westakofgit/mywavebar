@@ -64,10 +64,11 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 - **Menu bar** shows ▶ when paused. During playback the four bars show bass, low mids, mids and treble from left to right. The player analyzes the current track locally without microphone access. Enabling Reduce Motion in macOS keeps the icon still.
 - Hover over the menu bar icon for the track title and time. **Scroll** to change player volume in 5% steps, or smoothly on a trackpad. **Middle-click** to pause or resume.
 - Right-click the player icon to toggle **Обложка в строке меню** (artwork) and **Название трека в строке меню** (track title) independently. Both appear to the left of the playback indicator. Artwork is on by default and the title is off. Both preferences are saved.
-- **Left-click** to open the player. Track details, playback controls and the seek bar sit to the right of the artwork. Hover over the title to read it in full or over the seek bar to preview the time at the pointer.
-- The top right holds Like, Dislike, Track Radio and Volume. Disliking a song skips it. Hover over the speaker to temporarily replace the three nearby buttons with the volume slider.
+- **Left-click** to open the player. The title and artists appear to the right of the artwork. Long titles wrap to two lines. Hover over a title to read it in full.
+- Like, Dislike, Track Radio and the volume slider sit below the artist names. Disliking a song skips it.
+- The seek bar spans the player below the artwork. Hover over it to preview the time at the pointer. Previous, Play and Next sit together in the center below the bar.
 - **Моя волна** to the left of the tabs starts your personal station or resumes it if paused.
-- **Track radio** starts a station based on the current track. Click the radio icon in the top right, then click again to return to My Wave.
+- **Track radio** starts a station based on the current track. Click the radio icon next to Dislike, then click again to return to My Wave.
 - Hover over the artwork and click **↗** to open the current song on music.yandex.ru in your browser and pause local playback. Click the artwork itself to browse the album in the player.
 - **Right-click** the menu bar icon for track actions, display preferences, launch at login, token settings and Quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.

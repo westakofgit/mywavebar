@@ -17,7 +17,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.15.0"
+let APP_VERSION = "0.15.1"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -2051,6 +2051,7 @@ struct HoverIcon: View {
     let symbol: String
     var size: CGFloat = 14
     var color: Color = .white
+    var idleOpacity: Double = 0.8
     var disabled = false
     var help: String = ""
     let action: () -> Void
@@ -2060,7 +2061,7 @@ struct HoverIcon: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .semibold))
-                .foregroundColor(color.opacity(disabled ? 0.25 : (hovering ? 1.0 : 0.8)))
+                .foregroundColor(color.opacity(disabled ? 0.25 : (hovering ? 1.0 : idleOpacity)))
                 .scaleEffect(hovering && !disabled ? 1.15 : 1.0)
                 .frame(width: size + 12, height: size + 12)
                 .contentShape(Rectangle())
@@ -2152,7 +2153,7 @@ struct MusicPinStrip: View {
 
     var body: some View {
         if let pins = model.musicPins, !pins.isEmpty {
-            Divider().opacity(0.32)
+            Divider().opacity(0.18)
             LazyVGrid(columns: columns, alignment: .leading, spacing: 7) {
                 ForEach(pins) { pin in thumbnail(pin) }
                 if model.pinsFailed { retry }
@@ -2175,15 +2176,15 @@ struct MusicPinStrip: View {
                     .allowsHitTesting(false)
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 6)
+            .padding(.horizontal, 16).padding(.vertical, 8)
         } else if model.pinsFailed {
-            Divider().opacity(0.32)
+            Divider().opacity(0.18)
             HStack {
                 Text("Не удалось загрузить закрепления").font(.caption).foregroundColor(.secondary)
                 Spacer()
                 retry
             }
-            .padding(.horizontal, 14).padding(.vertical, 3)
+            .padding(.horizontal, 16).padding(.vertical, 3)
         }
     }
 
@@ -2313,7 +2314,8 @@ struct LibraryView: View {
                 Text("Моя волна").font(.system(size: 10, weight: .regular)).lineLimit(1)
                     .foregroundColor(.white.opacity(personal || waveHovered ? 1 : 0.78))
             }
-            .frame(width: 58, height: 38)
+            .padding(.horizontal, 8)
+            .frame(height: 38)
             .background(.white.opacity(waveHovered ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 9))
             .contentShape(Rectangle())
         }
@@ -2325,23 +2327,26 @@ struct LibraryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider().opacity(0.32)
-            HStack(spacing: 2) {
+            Divider().opacity(0.18)
+            HStack(spacing: 0) {
                 myWaveButton
                 ForEach(Tab.allCases, id: \.self) { item in
                     let active = tab == item && model.destinations.isEmpty
+                    Spacer(minLength: 0)
                     Button {
                         model.destinations.removeAll()
                         section = active ? "" : item.rawValue
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: item.symbol).frame(height: 13)
+                                .opacity(active || hovered == item ? 1 : 0.8)
                             Text(item.rawValue).font(.system(size: 10, weight: .regular))
                                 .lineLimit(1).minimumScaleFactor(0.88)
                         }
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(active ? Color(red: 1, green: 0.69, blue: 0.84) : .white.opacity(hovered == item ? 1 : 0.76))
-                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .padding(.horizontal, 8)
+                        .frame(height: 38)
                         .background {
                             if active { RoundedRectangle(cornerRadius: 9).fill(waveGradient).opacity(0.2) }
                             else if hovered == item { RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.1)) }
@@ -2353,8 +2358,7 @@ struct LibraryView: View {
                     .help(active ? "Свернуть" : item.rawValue)
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 7)
+            .padding(8)
             MusicPinStrip(model: model)
             if let destination = model.destinations.last {
                 quickPage(destination)
@@ -3251,6 +3255,7 @@ struct TrackRows: View {
 }
 
 struct PlayerView: View {
+    static let panelWidth: CGFloat = 368
     @ObservedObject var model: PlayerModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playHovering = false
@@ -3276,7 +3281,7 @@ struct PlayerView: View {
                 TokenView(model: model)
             }
         }
-        .frame(width: 340)
+        .frame(width: Self.panelWidth)
         .background(backgroundLayer)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .environment(\.colorScheme, .dark)
@@ -3308,11 +3313,11 @@ struct PlayerView: View {
                     .resizable()
                     .scaledToFill()
                     .blur(radius: 50)
-                    .saturation(1.75)
-                    .opacity(0.65)
+                    .saturation(1.35)
+                    .opacity(0.56)
                     .id(ObjectIdentifier(img))
                     .transition(.opacity)
-                LinearGradient(colors: [.black.opacity(0.27), .black.opacity(0.43)],
+                LinearGradient(colors: [.black.opacity(0.32), .black.opacity(0.48)],
                                startPoint: .top, endPoint: .bottom)
             }
         }
@@ -3368,8 +3373,8 @@ struct PlayerView: View {
     // MARK: играем
 
     private func playerBody(_ track: Track) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 12) {
+        VStack(spacing: 10) {
+            HStack(spacing: 16) {
                 ZStack(alignment: .topTrailing) {
                     if let album = track.linkedAlbum {
                         Button { model.openAlbum(album) } label: { cover }
@@ -3389,28 +3394,27 @@ struct PlayerView: View {
                 .contentShape(Rectangle())
                 .onHover { coverHovering = $0 }
 
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 3) {
+                VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(track.title)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(2)
                             .help(track.title)
-                        trackActions.fixedSize()
+                        ArtistLinks(model: model, track: track)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.64))
                     }
-                    .padding(.top, -4)
-                    ArtistLinks(model: model, track: track)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.72))
-                        .frame(height: 14)
-                    controlsRow
-                    progressRow
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    trackActions
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 84)
             }
             .contentShape(Rectangle())
             .contextMenu { TrackMenu(model: model, track: track) }
+
+            progressRow
+            controlsRow
 
             if !model.statusLine.isEmpty {
                 Text(model.statusLine)
@@ -3419,8 +3423,8 @@ struct PlayerView: View {
                     .lineLimit(2)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 
     private var cover: some View {
@@ -3443,11 +3447,11 @@ struct PlayerView: View {
 
     private var progressRow: some View {
         let dur = Swift.max(model.current?.durationSec ?? 1, 1)
-        return HStack(spacing: 5) {
+        return HStack(spacing: 8) {
             Text(fmtTime(model.elapsed))
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundColor(.white.opacity(0.6))
-                .frame(width: 29, alignment: .leading)
+                .frame(width: 32, alignment: .leading)
             BarSlider(
                 value: Binding(
                     get: { Swift.min(model.elapsed, dur) },
@@ -3463,55 +3467,51 @@ struct PlayerView: View {
             Text(fmtTime(dur))
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundColor(.white.opacity(0.6))
-                .frame(width: 29, alignment: .trailing)
+                .frame(width: 32, alignment: .trailing)
         }
     }
 
     private var trackActions: some View {
-        let expanded = volumeHovering || editingVolume
         let accent = Color(red: 1, green: 0.4, blue: 0.67)
         let stationName = model.seedTitle.map { "Волна по треку «\($0)»" } ?? "Волна по треку"
-        return ZStack(alignment: .trailing) {
-            HStack(spacing: 0) {
-                HoverIcon(
-                    symbol: model.currentLiked ? "heart.fill" : "heart", size: 12,
-                    color: model.currentLiked ? accent : .white, help: "Лайк"
-                ) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
-                }
-                HoverIcon(
-                    symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown", size: 12,
-                    color: model.currentDisliked ? .orange : .white,
-                    help: "Дизлайк (трек скипнется и больше не появится)"
-                ) { model.toggleDislike() }
-                HoverIcon(
-                    symbol: "dot.radiowaves.left.and.right", size: 12,
-                    color: model.isTrackStation ? accent : .white,
-                    help: model.isTrackStation ? "\(stationName)\nВернуться к Моей волне" : "Запустить волну по этому треку"
-                ) {
-                    if model.isTrackStation { model.resetToMyWave() }
-                    else { model.startWaveFromCurrent() }
-                }
+        return HStack(spacing: 8) {
+            HoverIcon(
+                symbol: model.currentLiked ? "heart.fill" : "heart", size: 13,
+                color: model.currentLiked ? accent : .white, idleOpacity: model.currentLiked ? 1 : 0.6,
+                help: "Лайк"
+            ) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
             }
-            .padding(.trailing, 24)
-            .opacity(expanded ? 0 : 1)
-            .allowsHitTesting(!expanded)
-            .accessibilityHidden(expanded)
+            HoverIcon(
+                symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown", size: 13,
+                color: model.currentDisliked ? .orange : .white, idleOpacity: model.currentDisliked ? 1 : 0.6,
+                help: "Дизлайк (трек скипнется и больше не появится)"
+            ) { model.toggleDislike() }
+            HoverIcon(
+                symbol: "dot.radiowaves.left.and.right", size: 13,
+                color: model.isTrackStation ? accent : .white, idleOpacity: model.isTrackStation ? 1 : 0.6,
+                help: model.isTrackStation ? "\(stationName)\nВернуться к Моей волне" : "Запустить волну по этому треку"
+            ) {
+                if model.isTrackStation { model.resetToMyWave() }
+                else { model.startWaveFromCurrent() }
+            }
+            Spacer(minLength: 0)
             volumeControl
         }
     }
 
     private var controlsRow: some View {
-        HStack(spacing: 12) {
-            HoverIcon(symbol: "backward.fill", size: 14, help: "Назад") { model.prev() }
+        HStack(spacing: 18) {
+            HoverIcon(symbol: "backward.fill", size: 15, help: "Назад") { model.prev() }
             playButton
-            HoverIcon(symbol: "forward.fill", size: 14, disabled: !model.hasToken, help: "Дальше") { model.next() }
+            HoverIcon(symbol: "forward.fill", size: 15, disabled: !model.hasToken, help: "Дальше") { model.next() }
         }
-        .frame(maxWidth: .infinity, minHeight: 34)
+        .frame(maxWidth: .infinity)
         .overlay(alignment: .leading) {
             if model.activeList != nil {
                 HoverIcon(symbol: "shuffle", size: 12,
                           color: model.shuffledOrder == nil ? .white : Color(red: 1, green: 0.4, blue: 0.67),
+                          idleOpacity: model.shuffledOrder == nil ? 0.6 : 1,
                           help: model.shuffledOrder == nil ? "Перемешать очередь" : "Играть по порядку") {
                     model.toggleShuffle()
                 }
@@ -3530,7 +3530,7 @@ struct PlayerView: View {
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 8, weight: .bold))
                     }
-                    .foregroundColor(expanded ? Color(red: 1, green: 0.4, blue: 0.67) : .white.opacity(0.8))
+                    .foregroundColor(expanded ? Color(red: 1, green: 0.4, blue: 0.67) : .white.opacity(0.6))
                     .frame(width: 32, height: 24)
                     .contentShape(Rectangle())
                 }
@@ -3542,8 +3542,13 @@ struct PlayerView: View {
     }
 
     private var volumeControl: some View {
-        let expanded = volumeHovering || editingVolume
-        return HStack(spacing: 0) {
+        let active = volumeHovering || editingVolume
+        return HStack(spacing: 4) {
+            Image(systemName: volumeSymbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white.opacity(active ? 1 : 0.6))
+                .scaleEffect(active ? 1.1 : 1)
+                .frame(width: 24, height: 24)
             BarSlider(
                 value: Binding(
                     get: { Double(model.volume) },
@@ -3553,19 +3558,10 @@ struct PlayerView: View {
                 onEditingChanged: { editingVolume = $0 }
             )
             .frame(width: 72)
-            .frame(width: expanded ? 72 : 0, alignment: .trailing)
-            .clipped()
-            .opacity(expanded ? 1 : 0)
-            .allowsHitTesting(expanded)
-            Image(systemName: volumeSymbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white.opacity(expanded ? 1 : 0.8))
-                .scaleEffect(expanded ? 1.1 : 1)
-                .frame(width: 24, height: 24)
         }
         .contentShape(Rectangle())
         .onHover { volumeHovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: expanded)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: active)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Громкость плеера")
         .accessibilityValue("\(Int((model.volume * 100).rounded()))%")
@@ -3583,13 +3579,13 @@ struct PlayerView: View {
             ZStack {
                 Circle()
                     .fill(.white)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 38, height: 38)
                     .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
                 if isLoading {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.black.opacity(0.85))
                 }
             }
@@ -3825,7 +3821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // У индикатора своя шаблонная картинка. Цветная обложка и текст не меняются при смене кадра.
     private func updateTrayDetails(_ button: NSStatusBarButton) {
         let art = showTrayCover && model.current != nil ? model.artwork : nil
-        var title = showTrayTitle ? (model.current?.title ?? "") : ""
+        var title = showTrayTitle ? (model.current?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
         if title.count > 30 { title = String(title.prefix(29)) + "…" }
         guard coverSource !== art || displayedTitle != title else { return }
         coverSource = art
@@ -3839,8 +3835,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             details.append(NSAttributedString(attachment: attachment))
         }
         if !title.isEmpty {
-            details.append(NSAttributedString(string: art == nil ? title : "  " + title,
+            details.append(NSAttributedString(string: art == nil ? title : "\u{2002}" + title,
                                               attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+        }
+        // Между обложкой и текстом 6 пт. Перед индикатором часть отступа уже даёт сама кнопка.
+        if details.length > 0 {
+            details.append(NSAttributedString(string: "\u{2004}", attributes: [.font: font]))
         }
         button.attributedTitle = details
         button.imagePosition = details.length == 0 ? .imageOnly : .imageRight
@@ -3933,7 +3933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hv = makeHostingView()
         let btnRect = btnWindow.convertToScreen(btn.convert(btn.bounds, to: nil))
         var size = playerSize(hv, availableHeight: btnWindow.screen.map { btnRect.minY - $0.visibleFrame.minY - 14 })
-        if size.width < 10 { size = NSSize(width: 340, height: 160) }
+        if size.width < 10 { size = NSSize(width: PlayerView.panelWidth, height: 160) }
 
         let p = AnchoredPanel(
             contentRect: NSRect(origin: .zero, size: size),
