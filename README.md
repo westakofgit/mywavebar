@@ -19,9 +19,9 @@ Click the menu bar icon and choose a tab below the playback controls. Click the 
 
 Click the heart next to an artist or playlist in search, in your library or on its page to save it to your Yandex Music favorites. Click again to remove the favorite. Your own playlists stay in **Плейлисты**. Removing a favorite keeps all tracks and your current queue intact.
 
-Shuffle in a list header starts playback with a random track. Shuffle next to the like and dislike buttons changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
+Shuffle in a list header starts playback with a random track. While playing a list, the shuffle button to the left of Previous changes the queue order without interrupting playback. Additional pages are mixed into the unplayed part of the queue.
 
-Click the list name and chevron below the current song to show or hide the queue. The app remembers this preference.
+Click the list icon with a chevron to the right of Next to show or hide the queue. Hover to see the list name. The app remembers whether the queue was open.
 
 To resize the player, open any list and drag the handle along the bottom edge. The app remembers the list height (180–620 points) across launches and temporarily limits it to the space available on your display.
 
@@ -64,12 +64,12 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 - **Menu bar** shows ▶ when paused. During playback the four bars show bass, low mids, mids and treble from left to right. The player analyzes the current track locally without microphone access. Enabling Reduce Motion in macOS keeps the icon still.
 - Hover over the menu bar icon for the track title and time. **Scroll** to change player volume in 5% steps, or smoothly on a trackpad. **Middle-click** to pause or resume.
 - Right-click the player icon to toggle **Обложка в строке меню** (artwork) and **Название трека в строке меню** (track title) independently. Both appear to the left of the playback indicator. Artwork is on by default and the title is off. Both preferences are saved.
-- **Left-click** to open the player. Hover over the speaker to reveal the volume slider or over the seek bar to preview the time at the pointer. Disliking a track also skips it.
+- **Left-click** to open the player. Track details, playback controls and the seek bar sit to the right of the artwork. Hover over the title to read it in full or over the seek bar to preview the time at the pointer.
+- The top right holds Like, Dislike, Track Radio and Volume. Disliking a song skips it. Hover over the speaker to temporarily replace the three nearby buttons with the volume slider.
 - **Моя волна** to the left of the tabs starts your personal station or resumes it if paused.
 - **Track radio** starts a station based on the current track. Click the radio icon in the top right, then click again to return to My Wave.
-- Hover over the player to reveal **↗** beside the radio icon. Click it to open the current song on music.yandex.ru in your browser and pause local playback.
-- **Floating widget** — right-click the menu bar icon and choose **Открепить в плавающий виджет** to detach the player or **Прикрепить обратно в меню-бар** to return it. The player remembers its position.
-- **Right click** — menu: restart wave, pin/unpin, tray display mode, launch at login, change token, quit.
+- Hover over the artwork and click **↗** to open the current song on music.yandex.ru in your browser and pause local playback. Click the artwork itself to browse the album in the player.
+- **Right-click** the menu bar icon for track actions, display preferences, launch at login, token settings and Quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
 - The player sends radio feedback only while playing a station.
 - **Updates** come from this fork's GitHub releases. The player looks for updates every six hours and offers them in the right-click menu.

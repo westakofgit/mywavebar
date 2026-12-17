@@ -5,7 +5,7 @@
 // Токен ищется в: $YANDEX_MUSIC_TOKEN → ~/.config/ymdl/token → ~/.secrets/yandex-music.
 //
 // UI: обложка, название и индикатор в трее; левый клик — попап с обложкой/контролами;
-// Правый клик открывает меню, в котором можно включить плавающий виджет.
+// Правый клик открывает меню действий и настроек.
 
 import AppKit
 import AVFoundation
@@ -17,7 +17,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.14.0"
+let APP_VERSION = "0.15.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -973,20 +973,23 @@ private final class TrackMeter {
     }
 
     func levels(at time: Double) -> Bands {
-        var peak = windows.withLock { history in
-            var result = Bands.zero
-            for window in history where window.time >= time - 0.055 && window.time <= time + 0.015 {
-                for i in 0..<4 { result[i] = max(result[i], window.power[i]) }
+        // Средняя мощность за 50 мс, чтобы один пик не заполнял всю полосу.
+        var power = windows.withLock { history in
+            var total = Bands.zero
+            var samples: Float = 0
+            for window in history where window.time >= time - 0.04 && window.time <= time + 0.01 {
+                total += window.power
+                samples += 1
             }
-            return result
+            return total / max(1, samples)
         }
-        let gain = Bands(0, 3, 6, 9)
+        // Компенсация до +3 дБ. Плавная шкала с серединой около −14 дБFS.
+        let gain = Bands(1, 1.12, 1.26, 1.41)
         for i in 0..<4 {
-            let db = 10 * log10(max(peak[i], 1e-8)) + gain[i]
-            let level = min(1, max(0, (db + 55) / 46))
-            peak[i] = level * level
+            let rms = sqrt(power[i]) * gain[i]
+            power[i] = rms.isFinite ? rms / (rms + 0.20) : 0
         }
-        return peak
+        return power
     }
 
     func install(on item: AVPlayerItem, track: AVAssetTrack) -> Bool {
@@ -2149,8 +2152,8 @@ struct MusicPinStrip: View {
 
     var body: some View {
         if let pins = model.musicPins, !pins.isEmpty {
-            Divider().opacity(0.55)
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 9) {
+            Divider().opacity(0.32)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 7) {
                 ForEach(pins) { pin in thumbnail(pin) }
                 if model.pinsFailed { retry }
             }
@@ -2172,9 +2175,9 @@ struct MusicPinStrip: View {
                     .allowsHitTesting(false)
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 8)
+            .padding(.horizontal, 14).padding(.vertical, 6)
         } else if model.pinsFailed {
-            Divider().opacity(0.55)
+            Divider().opacity(0.32)
             HStack {
                 Text("Не удалось загрузить закрепления").font(.caption).foregroundColor(.secondary)
                 Spacer()
@@ -2322,7 +2325,7 @@ struct LibraryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Divider().opacity(0.55)
+            Divider().opacity(0.32)
             HStack(spacing: 2) {
                 myWaveButton
                 ForEach(Tab.allCases, id: \.self) { item in
@@ -3251,7 +3254,7 @@ struct PlayerView: View {
     @ObservedObject var model: PlayerModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playHovering = false
-    @State private var playerHovering = false
+    @State private var coverHovering = false
     @State private var volumeHovering = false
     @State private var editingVolume = false
     @State private var backdrop: NSImage?
@@ -3262,7 +3265,7 @@ struct PlayerView: View {
         Group {
             if model.hasToken {
                 VStack(spacing: 0) {
-                    if model.current == nil { idleBody } else { playerBody }
+                    if let track = model.current { playerBody(track) } else { idleBody }
                     if let favorites = model.favorites {
                         LibraryView(model: model, favorites: favorites, section: $section)
                             .id(ObjectIdentifier(favorites.client))
@@ -3275,30 +3278,7 @@ struct PlayerView: View {
         }
         .frame(width: 340)
         .background(backgroundLayer)
-        .overlay(alignment: .topTrailing) {
-            if model.current != nil {
-                HStack(spacing: 2) {
-                    HoverIcon(
-                        symbol: "arrow.up.forward.app.fill", size: 10,
-                        help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
-                    ) { model.openInBrowser() }
-                    .opacity(playerHovering ? 1 : 0)
-                    .allowsHitTesting(playerHovering)
-                    .animation(.easeOut(duration: 0.15), value: playerHovering)
-                    HoverIcon(
-                        symbol: "dot.radiowaves.left.and.right", size: 12,
-                        color: model.isTrackStation ? Color(red: 0.95, green: 0.45, blue: 0.75) : .white,
-                        help: model.isTrackStation ? "Вернуться к Моей волне" : "Запустить волну по этому треку"
-                    ) {
-                        if model.isTrackStation { model.resetToMyWave() }
-                        else { model.startWaveFromCurrent() }
-                    }
-                }
-                .padding(4)
-            }
-        }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onHover { playerHovering = $0 }
         .environment(\.colorScheme, .dark)
         .onChange(of: section) { value in
             if value == "queue" { playlistExpanded = true }
@@ -3387,69 +3367,50 @@ struct PlayerView: View {
 
     // MARK: играем
 
-    private var playerBody: some View {
-        VStack(spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                if let album = model.current?.linkedAlbum {
-                    Button { model.openAlbum(album) } label: { cover }
-                        .buttonStyle(.plain)
-                        .help("Открыть альбом «\(album.name)»")
-                } else { cover }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.current?.title ?? "")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                    if let track = model.current {
-                        ArtistLinks(model: model, track: track)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.white.opacity(0.7))
-                    }
-                    if let track = model.current, !track.album.isEmpty, track.album != model.activeList?.title,
-                       track.album.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .localizedCaseInsensitiveCompare(track.title.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
-                        Text(track.album)
-                            .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.4))
+    private func playerBody(_ track: Track) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 12) {
+                ZStack(alignment: .topTrailing) {
+                    if let album = track.linkedAlbum {
+                        Button { model.openAlbum(album) } label: { cover }
+                            .buttonStyle(.plain)
+                            .help("Открыть альбом «\(album.name)»")
+                    } else { cover }
+                    HoverIcon(
+                        symbol: "arrow.up.right", size: 11,
+                        help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
+                    ) { model.openInBrowser() }
+                    .background(.black.opacity(0.65), in: Circle())
+                    .padding(4)
+                    .opacity(coverHovering ? 1 : 0)
+                    .allowsHitTesting(coverHovering)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: coverHovering)
+                }
+                .contentShape(Rectangle())
+                .onHover { coverHovering = $0 }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 3) {
+                        Text(track.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
                             .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help(track.title)
+                        trackActions.fixedSize()
                     }
-                    if let list = model.activeList {
-                        Button {
-                            let collapse = section == "queue" && model.destinations.isEmpty
-                            model.destinations.removeAll()
-                            section = collapse ? "" : "queue"
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "list.bullet")
-                                Text(list.title).lineLimit(1)
-                                Image(systemName: section == "queue" ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 9, weight: .bold))
-                            }
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(section == "queue" ? .white : Color(red: 1, green: 0.62, blue: 0.8))
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.white.opacity(section == "queue" ? 0.17 : 0.08), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help(section == "queue" ? "Скрыть плейлист" : "Показать плейлист")
-                        .accessibilityLabel(section == "queue" ? "Скрыть плейлист" : "Показать плейлист")
-                    } else if model.isTrackStation {
-                        Text("волна по треку" + (model.seedTitle.map { ": \($0)" } ?? ""))
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundColor(Color(red: 0.95, green: 0.45, blue: 0.75))
-                            .lineLimit(1)
-                    }
+                    .padding(.top, -4)
+                    ArtistLinks(model: model, track: track)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.72))
+                        .frame(height: 14)
+                    controlsRow
+                    progressRow
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 40)
             }
             .contentShape(Rectangle())
-            .contextMenu {
-                if let track = model.current { TrackMenu(model: model, track: track) }
-            }
-
-            progressRow
-            controlsRow
+            .contextMenu { TrackMenu(model: model, track: track) }
 
             if !model.statusLine.isEmpty {
                 Text(model.statusLine)
@@ -3458,7 +3419,8 @@ struct PlayerView: View {
                     .lineLimit(2)
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private var cover: some View {
@@ -3481,11 +3443,11 @@ struct PlayerView: View {
 
     private var progressRow: some View {
         let dur = Swift.max(model.current?.durationSec ?? 1, 1)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 5) {
             Text(fmtTime(model.elapsed))
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundColor(.white.opacity(0.6))
-                .frame(width: 32, alignment: .leading)
+                .frame(width: 29, alignment: .leading)
             BarSlider(
                 value: Binding(
                     get: { Swift.min(model.elapsed, dur) },
@@ -3501,51 +3463,80 @@ struct PlayerView: View {
             Text(fmtTime(dur))
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundColor(.white.opacity(0.6))
-                .frame(width: 32, alignment: .trailing)
+                .frame(width: 29, alignment: .trailing)
+        }
+    }
+
+    private var trackActions: some View {
+        let expanded = volumeHovering || editingVolume
+        let accent = Color(red: 1, green: 0.4, blue: 0.67)
+        let stationName = model.seedTitle.map { "Волна по треку «\($0)»" } ?? "Волна по треку"
+        return ZStack(alignment: .trailing) {
+            HStack(spacing: 0) {
+                HoverIcon(
+                    symbol: model.currentLiked ? "heart.fill" : "heart", size: 12,
+                    color: model.currentLiked ? accent : .white, help: "Лайк"
+                ) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
+                }
+                HoverIcon(
+                    symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown", size: 12,
+                    color: model.currentDisliked ? .orange : .white,
+                    help: "Дизлайк (трек скипнется и больше не появится)"
+                ) { model.toggleDislike() }
+                HoverIcon(
+                    symbol: "dot.radiowaves.left.and.right", size: 12,
+                    color: model.isTrackStation ? accent : .white,
+                    help: model.isTrackStation ? "\(stationName)\nВернуться к Моей волне" : "Запустить волну по этому треку"
+                ) {
+                    if model.isTrackStation { model.resetToMyWave() }
+                    else { model.startWaveFromCurrent() }
+                }
+            }
+            .padding(.trailing, 24)
+            .opacity(expanded ? 0 : 1)
+            .allowsHitTesting(!expanded)
+            .accessibilityHidden(expanded)
+            volumeControl
         }
     }
 
     private var controlsRow: some View {
-        HStack(spacing: 0) {
-            HoverIcon(
-                symbol: model.currentLiked ? "heart.fill" : "heart",
-                size: 15,
-                color: model.currentLiked ? Color(red: 1.0, green: 0.3, blue: 0.4) : .white,
-                disabled: model.current == nil,
-                help: "Лайк"
-            ) {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { model.toggleLike() }
-            }
-
-            HoverIcon(
-                symbol: model.currentDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown",
-                size: 13,
-                color: model.currentDisliked ? Color.orange : .white,
-                disabled: model.current == nil,
-                help: "Дизлайк (трек скипнется и больше не появится)"
-            ) {
-                model.toggleDislike()
-            }
-
+        HStack(spacing: 12) {
+            HoverIcon(symbol: "backward.fill", size: 14, help: "Назад") { model.prev() }
+            playButton
+            HoverIcon(symbol: "forward.fill", size: 14, disabled: !model.hasToken, help: "Дальше") { model.next() }
+        }
+        .frame(maxWidth: .infinity, minHeight: 34)
+        .overlay(alignment: .leading) {
             if model.activeList != nil {
-                HoverIcon(symbol: "shuffle", size: 13,
+                HoverIcon(symbol: "shuffle", size: 12,
                           color: model.shuffledOrder == nil ? .white : Color(red: 1, green: 0.4, blue: 0.67),
                           help: model.shuffledOrder == nil ? "Перемешать очередь" : "Играть по порядку") {
                     model.toggleShuffle()
                 }
             }
-
-            Spacer(minLength: 0)
-            volumeControl
         }
-        .frame(maxWidth: .infinity, minHeight: 40)
-        .overlay {
-            HStack(spacing: 12) {
-                HoverIcon(symbol: "backward.fill", size: 15,
-                          disabled: model.current == nil, help: "Назад") { model.prev() }
-                playButton
-                HoverIcon(symbol: "forward.fill", size: 15,
-                          disabled: !model.hasToken, help: "Дальше") { model.next() }
+        .overlay(alignment: .trailing) {
+            if let list = model.activeList {
+                let expanded = section == "queue" && model.destinations.isEmpty
+                let label = expanded ? "Скрыть очередь «\(list.title)»" : "Показать очередь «\(list.title)»"
+                Button {
+                    model.destinations.removeAll()
+                    section = expanded ? "" : "queue"
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "list.bullet").font(.system(size: 12, weight: .semibold))
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundColor(expanded ? Color(red: 1, green: 0.4, blue: 0.67) : .white.opacity(0.8))
+                    .frame(width: 32, height: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(label)
+                .accessibilityLabel(label)
             }
         }
     }
@@ -3561,15 +3552,16 @@ struct PlayerView: View {
                 total: 1,
                 onEditingChanged: { editingVolume = $0 }
             )
-            .frame(width: 60)
-            .frame(width: expanded ? 60 : 0, alignment: .trailing)
+            .frame(width: 72)
+            .frame(width: expanded ? 72 : 0, alignment: .trailing)
             .clipped()
             .opacity(expanded ? 1 : 0)
             .allowsHitTesting(expanded)
             Image(systemName: volumeSymbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.white.opacity(expanded ? 1 : 0.75))
-                .frame(width: 28, height: 30)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white.opacity(expanded ? 1 : 0.8))
+                .scaleEffect(expanded ? 1.1 : 1)
+                .frame(width: 24, height: 24)
         }
         .contentShape(Rectangle())
         .onHover { volumeHovering = $0 }
@@ -3591,13 +3583,13 @@ struct PlayerView: View {
             ZStack {
                 Circle()
                     .fill(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 30, height: 30)
                     .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
                 if isLoading {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.black.opacity(0.85))
                 }
             }
@@ -3670,30 +3662,7 @@ struct TokenView: View {
     }
 }
 
-// MARK: - Floating panel (открепляемый виджет)
-
-final class FloatingPanel: NSPanel {
-    init(content: NSView) {
-        super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 344, height: 150),
-            styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
-            backing: .buffered, defer: false
-        )
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
-        isMovableByWindowBackground = true
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        becomesKeyOnlyIfNeeded = true
-        isReleasedWhenClosed = false
-        contentView = content
-        setFrameAutosaveName("YMBarFloatingPanel")
-    }
-    override var canBecomeKey: Bool { true }
-}
+// MARK: - Окно плеера
 
 /// Безрамочная панель-«попап», которую мы сами позиционируем под иконкой в трее.
 /// NSPopover в accessory-приложениях глючит (не закрывается transient, съезжает
@@ -3759,12 +3728,10 @@ private func meterImage(_ heights: SIMD4<Float>?) -> NSImage {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     let model = PlayerModel()
     var anchored: AnchoredPanel?
-    var panel: FloatingPanel?
-    var isPinned = UserDefaults.standard.bool(forKey: "pinned")
     var clickMonitorGlobal: Any?
     var clickMonitorLocal: Any?
     private var trayInputMonitor: Any?
@@ -3787,8 +3754,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onTick = { [weak self] in self?.refreshTitle() }
         model.bootstrap()
         refreshTitle()
-
-        if isPinned { showPanel() }
 
         // проверка обновлений: через пару секунд после старта и дальше раз в 6 часов
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -3838,7 +3803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var heights = SIMD4<Float>.zero
         for i in 0..<4 {
             let delta = target[i] - levels[i]
-            levels[i] += delta * (delta > 0 ? 0.80 : 0.21)
+            levels[i] += delta * (delta > 0 ? 0.60 : 0.30)
             heights[i] = 2.5 + (25 * levels[i]).rounded() / 2
         }
         guard heights != drawnHeights else { return }
@@ -3906,16 +3871,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ?? (model.hasToken ? "MyWaveBar Yandex Music" : "MyWaveBar Yandex Music — нужен токен (клик)")
         btn.setAccessibilityLabel(btn.toolTip)
 
-        // окна подстраиваем под высоту контента (token-view ↔ плеер)
-        if let p = panel, p.isVisible, let cv = p.contentView {
-            let fit = playerSize(cv, availableHeight: p.screen.map { $0.visibleFrame.height - 12 })
-            if fit.height > 10, abs(cv.frame.height - fit.height) > 0.5 {
-                let top = p.frame.maxY
-                p.setContentSize(fit)
-                let bottom = p.screen?.visibleFrame.minY ?? p.frame.minY
-                p.setFrameOrigin(NSPoint(x: p.frame.minX, y: max(bottom, top - p.frame.height)))
-            }
-        }
         if let a = anchored, a.isVisible, let cv = a.contentView {
             let fit = playerSize(cv, availableHeight: a.screen.map { a.frame.maxY - $0.visibleFrame.minY - 8 })
             if fit.height > 10, abs(a.frame.height - fit.height) > 0.5 {
@@ -3957,12 +3912,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func statusClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
             showMenu()
-            return
-        }
-        if isPinned {
-            // виджет уже на столе — просто поднимем его
-            model.refreshMusicPins()
-            panel?.orderFrontRegardless()
             return
         }
         toggleAnchored()
@@ -4041,42 +3990,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func removeClickMonitors() {
         if let m = clickMonitorGlobal { NSEvent.removeMonitor(m); clickMonitorGlobal = nil }
         if let m = clickMonitorLocal { NSEvent.removeMonitor(m); clickMonitorLocal = nil }
-    }
-
-    func togglePin() {
-        isPinned.toggle()
-        UserDefaults.standard.set(isPinned, forKey: "pinned")
-        closeAnchored()
-        if isPinned {
-            showPanel()
-        } else {
-            panel?.close()
-            panel = nil
-        }
-    }
-
-    func showPanel() {
-        let hv = makeHostingView()
-        if panel == nil {
-            let p = FloatingPanel(content: hv)
-            p.delegate = self
-            panel = p
-        } else {
-            panel?.contentView = hv
-        }
-        if let p = panel {
-            let fit = playerSize(hv, availableHeight: p.screen.map { $0.visibleFrame.height - 12 })
-            if fit.height > 10 { p.setContentSize(fit) }
-            p.orderFrontRegardless()
-        }
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        if (notification.object as? FloatingPanel) === panel {
-            isPinned = false
-            UserDefaults.standard.set(false, forKey: "pinned")
-            panel = nil
-        }
     }
 
     // MARK: updates
@@ -4206,8 +4119,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         autoplay.target = self
         autoplay.state = model.autoplaySimilar ? .on : .off
         menu.addItem(autoplay)
-        menu.addItem(withTitle: isPinned ? "Прикрепить обратно в меню-бар" : "Открепить в плавающий виджет",
-                     action: #selector(menuPin), keyEquivalent: "").target = self
         let cover = menu.addItem(withTitle: "Обложка в строке меню", action: #selector(menuToggleTrayCover), keyEquivalent: "")
         cover.target = self
         cover.state = showTrayCover ? .on : .off
@@ -4252,14 +4163,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Показываем плеер после закрытия системного меню.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if self.isPinned { self.panel?.orderFrontRegardless() }
-            else if self.anchored == nil { self.toggleAnchored() }
+            if self.anchored == nil { self.toggleAnchored() }
         }
     }
     @objc func menuResetStation() { model.resetToMyWave() }
     @objc func menuCheckUpdates() { checkForUpdates(interactive: true) }
     @objc func menuInstallUpdate() { if let rel = pendingRelease { offerUpdate(rel) } }
-    @objc func menuPin() { togglePin() }
     @objc func menuToggleLaunchAtLogin() {
         do {
             if SMAppService.mainApp.status == .enabled {
@@ -4283,7 +4192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func menuResetToken() {
         model.resetToken()
-        if isPinned { showPanel() } else if anchored == nil { toggleAnchored() }
+        if anchored == nil { toggleAnchored() }
     }
 }
 
