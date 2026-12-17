@@ -64,7 +64,7 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 - **Left click** — dark popover: blurred cover-art background, artwork, seekable progress bar, prev / play / next, like ❤️ / dislike 👎 (dislike also skips), volume.
 - **Track radio** — the radio button starts a wave seeded by the current track («слушать похожее»); press it again to reset the filter and return to your regular My Wave.
 - **Full browser mode** — the ↗ button (and a menu item) opens the current track's page on music.yandex.ru in your default browser, pausing local playback so the two don't overlap.
-- **Window icon** at the top right switches between the popover and a floating widget above other windows. The player remembers its position.
+- **Floating widget** — right-click the menu bar icon and choose **Открепить в плавающий виджет** to detach the player or **Прикрепить обратно в меню-бар** to return it. The player remembers its position.
 - **Right click** — menu: restart wave, pin/unpin, tray display mode, launch at login, change token, quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
 - The player sends radio feedback only while playing a station.

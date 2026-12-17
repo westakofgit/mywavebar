@@ -5,7 +5,7 @@
 // Токен ищется в: $YANDEX_MUSIC_TOKEN → ~/.config/ymdl/token → ~/.secrets/yandex-music.
 //
 // UI: иконка+трек+время в трее; левый клик — попап с обложкой/контролами;
-// правый клик — меню; «булавка» превращает попап в плавающий always-on-top виджет.
+// Правый клик открывает меню, в котором можно включить плавающий виджет.
 
 import AppKit
 import AVFoundation
@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.13.2"
+let APP_VERSION = "0.13.3"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -2931,8 +2931,6 @@ struct TrackRows: View {
 
 struct PlayerView: View {
     @ObservedObject var model: PlayerModel
-    var isPinned: Bool
-    var onPinToggle: () -> Void
     @State private var playHovering = false
     @AppStorage("librarySection") private var section = ""
     @AppStorage("playlistExpanded") private var playlistExpanded = false
@@ -2955,19 +2953,13 @@ struct PlayerView: View {
         .frame(width: 340)
         .background(backgroundLayer)
         .overlay(alignment: .topTrailing) {
-            HStack(spacing: 0) {
-                if model.current != nil {
-                    HoverIcon(
-                        symbol: "arrow.up.forward.app.fill", size: 10,
-                        help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
-                    ) { model.openInBrowser() }
-                }
+            if model.current != nil {
                 HoverIcon(
-                    symbol: isPinned ? "pip.exit" : "pip.enter", size: 10,
-                    help: isPinned ? "Вернуть в меню-бар" : "Открепить в плавающий виджет"
-                ) { onPinToggle() }
+                    symbol: "arrow.up.forward.app.fill", size: 10,
+                    help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
+                ) { model.openInBrowser() }
+                .padding(4)
             }
-            .padding(4)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .environment(\.colorScheme, .dark)
@@ -3561,8 +3553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func makeHostingView() -> NSView {
-        let view = PlayerView(model: model, isPinned: isPinned) { [weak self] in self?.togglePin() }
-        return NSHostingView(rootView: view)
+        NSHostingView(rootView: PlayerView(model: model))
     }
 
     // MARK: попап под иконкой (своя панель вместо NSPopover)
