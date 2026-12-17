@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.13.0"
+let APP_VERSION = "0.13.1"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -3506,7 +3506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                               attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
         }
         button.attributedTitle = details
-        button.imagePosition = details.length == 0 ? .imageOnly : .imageLeading
+        button.imagePosition = details.length == 0 ? .imageOnly : .imageRight
     }
 
     func refreshTitle() {
