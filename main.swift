@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.12.0"
+let APP_VERSION = "0.13.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -1920,40 +1920,17 @@ struct MusicPinButton: View {
 
 struct MusicPinStrip: View {
     @ObservedObject var model: PlayerModel
-    @AppStorage("musicPinsExpanded") private var expanded = true
+    private let columns = [GridItem(.adaptive(minimum: 34, maximum: 34), spacing: 9)]
 
     var body: some View {
         if let pins = model.musicPins, !pins.isEmpty {
             Divider().opacity(0.55)
-            HStack(spacing: 10) {
-                Button {
-                    expanded.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("Закреплено").font(.system(size: 11, weight: .semibold))
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundColor(.white.opacity(0.75))
-                    .frame(height: 24).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .contextMenu { Button("Обновить закрепления") { model.refreshMusicPins() } }
-                if expanded {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 9) {
-                            ForEach(pins) { pin in thumbnail(pin) }
-                        }
-                    }
-                    .frame(height: 36)
-                } else {
-                    Spacer()
-                    Text(String(pins.count)).font(.caption).foregroundColor(.secondary)
-                }
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 9) {
+                ForEach(pins) { pin in thumbnail(pin) }
                 if model.pinsFailed { retry }
             }
-            .padding(.horizontal, 14).padding(.vertical, expanded ? 7 : 3)
-            .onChange(of: expanded) { _ in DispatchQueue.main.async { model.onTick?() } }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 8)
         } else if model.pinsFailed {
             Divider().opacity(0.55)
             HStack {
@@ -1991,6 +1968,9 @@ struct MusicPinStrip: View {
         .contextMenu {
             Button("Слушать «\(pin.title)»") { model.openMusicPin(pin, play: true) }
             Button("Открепить") { model.setMusicPin(pin, on: false) }
+                .disabled(model.changingPin != nil || model.loadingPins)
+            Divider()
+            Button("Обновить закрепления") { model.refreshMusicPins() }
                 .disabled(model.changingPin != nil || model.loadingPins)
         }
     }
@@ -2057,6 +2037,7 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
+            MusicPinStrip(model: model)
             if let destination = model.destinations.last {
                 quickPage(destination)
                     .frame(height: 262, alignment: .top)
@@ -2962,7 +2943,6 @@ struct PlayerView: View {
                 VStack(spacing: 0) {
                     if model.current == nil { idleBody } else { playerBody }
                     if let favorites = model.favorites {
-                        MusicPinStrip(model: model)
                         LibraryView(model: model, favorites: favorites, section: $section)
                             .id(ObjectIdentifier(favorites.client))
                             .onAppear { model.refreshMusicPins() }
@@ -3398,26 +3378,26 @@ func isNewerVersion(_ tag: String) -> Bool {
 
 // MARK: - App delegate
 
-private enum TrayStyle: String, CaseIterable {
-    case equalizer, artwork, timer, track
-
-    var title: String {
-        switch self {
-        case .equalizer: return "Мини-эквалайзер"
-        case .artwork: return "Обложка"
-        case .timer: return "Таймер"
-        case .track: return "Трек и таймер"
-        }
-    }
-}
-
 private func meterImage(_ frame: Int?) -> NSImage {
     let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
         NSColor.black.setFill()
+        // На паузе оставляем ту же ширину, чтобы обложка и текст не сдвигались.
+        guard let frame else {
+            let play = NSBezierPath()
+            play.move(to: NSPoint(x: 4.5, y: 3))
+            play.line(to: NSPoint(x: 15, y: 9))
+            play.line(to: NSPoint(x: 4.5, y: 15))
+            play.close()
+            play.fill()
+            play.lineJoinStyle = .round
+            NSColor.black.setStroke()
+            play.stroke()
+            return true
+        }
+        let phase = Double(frame) * 2 * Double.pi / 30
         for i in 0..<4 {
-            let phase = Double(frame ?? 0) * 2 * Double.pi / 30
             let amplitude = sin(phase * [2.0, 3.0, 2.0, 4.0][i] + Double(i) * 2.3)
-            let height = frame == nil ? 3.0 : (8.5 + 4.5 * amplitude + 1.5 * sin(phase + Double(i))).rounded()
+            let height = (8.5 + 4.5 * amplitude + 1.5 * sin(phase + Double(i))).rounded()
             let rect = NSRect(x: 1 + 4.5 * CGFloat(i), y: (18 - height) / 2, width: 2.5, height: height)
             NSBezierPath(roundedRect: rect, xRadius: 1.25, yRadius: 1.25).fill()
         }
@@ -3467,15 +3447,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: title
 
-    private var trayStyle = TrayStyle(rawValue: UserDefaults.standard.string(forKey: "trayStyle") ?? "")
-        ?? (UserDefaults.standard.object(forKey: "trayCompact") as? Bool == false ? .track : .equalizer)
+    private var showTrayCover = UserDefaults.standard.object(forKey: "showTrayCover") as? Bool ?? true
+    private var showTrayTitle = UserDefaults.standard.bool(forKey: "showTrayTitle")
     private lazy var meterFrames = (0..<30).map { meterImage($0) }
-    private lazy var restingMeter = meterImage(nil)
+    private lazy var playIcon = meterImage(nil)
     private var meterFrame = 0
     private var meterTimer: Timer?
     private var coverSource: NSImage?
-    private var coverPaused = false
-    private var smallCover: NSImage?
+    private var displayedTitle: String?
 
     // Меняем только картинку кнопки. Таймер плеера и пересчёт высоты окна остаются независимыми.
     private func animateMeter(_ running: Bool) {
@@ -3495,69 +3474,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         meterTimer?.tolerance = 0.015
     }
 
-    private func trayCover(_ art: NSImage, paused: Bool) -> NSImage {
-        if coverSource === art, paused == coverPaused, let smallCover { return smallCover }
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+    private func trayCover(_ art: NSImage) -> NSImage {
+        NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
             NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).addClip()
             let size = art.size
             let side = min(size.width, size.height)
             let crop = NSRect(x: (size.width - side) / 2, y: (size.height - side) / 2, width: side, height: side)
             art.draw(in: rect, from: crop, operation: .sourceOver, fraction: 1)
-            if paused {
-                NSColor.black.withAlphaComponent(0.45).setFill()
-                rect.fill()
-                NSColor.white.setFill()
-                for x: CGFloat in [5.5, 10.5] {
-                    NSBezierPath(roundedRect: NSRect(x: x, y: 5, width: 2, height: 8), xRadius: 1, yRadius: 1).fill()
-                }
-            }
             return true
         }
+    }
+
+    // У индикатора своя шаблонная картинка. Цветная обложка и текст не меняются при смене кадра.
+    private func updateTrayDetails(_ button: NSStatusBarButton) {
+        let art = showTrayCover && model.current != nil ? model.artwork : nil
+        var title = showTrayTitle ? (model.current?.title ?? "") : ""
+        if title.count > 30 { title = String(title.prefix(29)) + "…" }
+        guard coverSource !== art || displayedTitle != title else { return }
         coverSource = art
-        coverPaused = paused
-        smallCover = image
-        return image
+        displayedTitle = title
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let details = NSMutableAttributedString(string: "")
+        if let art {
+            let attachment = NSTextAttachment()
+            attachment.image = trayCover(art)
+            attachment.bounds = NSRect(x: 0, y: ((font.capHeight - 18) / 2).rounded(), width: 18, height: 18)
+            details.append(NSAttributedString(attachment: attachment))
+        }
+        if !title.isEmpty {
+            details.append(NSAttributedString(string: art == nil ? title : "  " + title,
+                                              attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+        }
+        button.attributedTitle = details
+        button.imagePosition = details.length == 0 ? .imageOnly : .imageLeading
     }
 
     func refreshTitle() {
         guard let btn = statusItem.button else { return }
-        let moving = trayStyle == .equalizer && model.playbackAdvancing
-        animateMeter(moving && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        if trayStyle != .artwork || model.artwork == nil {
-            coverSource = nil
-            smallCover = nil
+        animateMeter(model.playbackAdvancing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        switch model.phase {
+        case .playing: btn.image = meterFrames[meterFrame]
+        case .paused, .idle: btn.image = playIcon
+        case .loading: btn.image = model.current == nil ? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil) : playIcon
+        case .needToken: btn.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
+        case .error: btn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
         }
-        func icon(_ name: String) -> NSImage? {
-            NSImage(systemSymbolName: name, accessibilityDescription: "Yandex Music")
-        }
-        let (text, image): (String, NSImage?) = {
-            if !model.hasToken { return ("", icon("music.note")) }
-            switch model.phase {
-            case .playing, .paused, .loading:
-                guard let t = model.current else { return ("", icon("music.note")) }
-                if trayStyle == .equalizer {
-                    return ("", moving ? meterFrames[meterFrame] : restingMeter)
-                }
-                if trayStyle == .artwork {
-                    guard let art = model.artwork else { return ("", icon("music.note")) }
-                    return ("", trayCover(art, paused: !model.isPlaying))
-                }
-                let state = icon(model.isPlaying ? "play.fill" : "pause.fill")
-                let time = fmtTime(model.elapsed)
-                if trayStyle == .timer { return (" \(time)", state) }
-                var name = "\(t.title) — \(t.artist)"
-                if name.count > 24 { name = String(name.prefix(23)) + "…" }
-                return (" \(name)  \(time)", state)
-            case .error:
-                return ("", icon("exclamationmark.triangle"))
-            default:
-                return ("", icon("music.note"))
-            }
-        }()
-        btn.image = image
-        btn.imagePosition = text.isEmpty ? .imageOnly : .imageLeading
-        btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        btn.title = text
+        updateTrayDetails(btn)
         btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)\n\(fmtTime(model.elapsed)) / \(fmtTime($0.durationSec))" }
             ?? (model.hasToken ? "MyWaveBar Yandex Music" : "MyWaveBar Yandex Music — нужен токен (клик)")
         btn.setAccessibilityLabel(btn.toolTip)
@@ -3841,12 +3803,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                      action: #selector(menuPin), keyEquivalent: "").target = self
         let styleItem = menu.addItem(withTitle: "Вид в строке меню", action: nil, keyEquivalent: "")
         let styles = NSMenu(title: styleItem.title)
-        for style in TrayStyle.allCases {
-            let option = styles.addItem(withTitle: style.title, action: #selector(menuTrayStyle(_:)), keyEquivalent: "")
-            option.target = self
-            option.representedObject = style.rawValue
-            option.state = style == trayStyle ? .on : .off
-        }
+        let cover = styles.addItem(withTitle: "Обложка", action: #selector(menuToggleTrayCover), keyEquivalent: "")
+        cover.target = self
+        cover.state = showTrayCover ? .on : .off
+        let title = styles.addItem(withTitle: "Название трека", action: #selector(menuToggleTrayTitle), keyEquivalent: "")
+        title.target = self
+        title.state = showTrayTitle ? .on : .off
         styleItem.submenu = styles
         if Bundle.main.bundlePath.hasSuffix(".app") {
             let loginItem = NSMenuItem(title: "Запускать при входе",
@@ -3905,10 +3867,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alertInfo("Не получилось переключить автозапуск: \(error.localizedDescription)")
         }
     }
-    @objc func menuTrayStyle(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? String, let style = TrayStyle(rawValue: value) else { return }
-        trayStyle = style
-        UserDefaults.standard.set(value, forKey: "trayStyle")
+    @objc func menuToggleTrayCover() {
+        showTrayCover.toggle()
+        UserDefaults.standard.set(showTrayCover, forKey: "showTrayCover")
+        refreshTitle()
+    }
+    @objc func menuToggleTrayTitle() {
+        showTrayTitle.toggle()
+        UserDefaults.standard.set(showTrayTitle, forKey: "showTrayTitle")
         refreshTitle()
     }
     @objc func menuResetToken() {

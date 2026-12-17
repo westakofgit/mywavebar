@@ -25,11 +25,11 @@ Click the list name and chevron below the current song to show or hide the queue
 
 ## Pinned music
 
-Artists, albums and playlists pinned in Yandex Music appear above the tabs in the player. The row refreshes when you open the player and stays hidden when empty.
+Artists, albums and playlists pinned in Yandex Music appear directly below the player tabs. Thumbnails follow your Yandex Music order from left to right and wrap onto new rows. The grid stays hidden when empty.
 
 - Click the pin beside an artist, album or playlist title on its page. Click again to unpin. Changes are saved to Yandex Music independently of favorites.
 - Click a thumbnail to open its page while the current song continues. Right-click to start playback or choose **Открепить** to unpin it.
-- Scroll horizontally to see more. Click **Закреплено** to collapse or expand the row. The player remembers your choice.
+- Pins refresh when you open the player. To refresh manually, right-click a thumbnail and choose **Обновить закрепления**.
 
 ## Track shortcuts
 
@@ -59,7 +59,8 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 
 ## Controls
 
-- **Menu bar** — right-click the player icon and open **Вид в строке меню** to choose the mini equalizer, album cover, timer, or track and timer. The four animated bars indicate playback, stop on pause and respect Reduce Motion. They do not measure audio frequencies. Hover for the title and time.
+- **Menu bar** — the player shows ▶ when paused and a mini equalizer during playback. The bars indicate playback without measuring audio frequencies and respect Reduce Motion. Hover for the title and time.
+- Right-click the icon and open **Вид в строке меню** to toggle **Обложка** (artwork) and **Название трека** (track title) independently. Artwork is on by default and the title is off. Both preferences are saved.
 - **Left click** — dark popover: blurred cover-art background, artwork, seekable progress bar, prev / play / next, like ❤️ / dislike 👎 (dislike also skips), volume.
 - **Track radio** — the radio button starts a wave seeded by the current track («слушать похожее»); press it again to reset the filter and return to your regular My Wave.
 - **Full browser mode** — the ↗ button (and a menu item) opens the current track's page on music.yandex.ru in your default browser, pausing local playback so the two don't overlap.
