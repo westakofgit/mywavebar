@@ -60,7 +60,7 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 ## Controls
 
 - **Menu bar** — the player shows ▶ when paused and a mini equalizer during playback. The bars indicate playback without measuring audio frequencies and respect Reduce Motion. Hover for the title and time.
-- Right-click the icon and open **Вид в строке меню** to toggle **Обложка** (artwork) and **Название трека** (track title) independently. Artwork is on by default and the title is off. Both preferences are saved.
+- Right-click the player icon to toggle **Обложка в строке меню** (artwork) and **Название трека в строке меню** (track title) independently. Both appear to the left of the playback indicator. Artwork is on by default and the title is off. Both preferences are saved.
 - **Left click** — dark popover: blurred cover-art background, artwork, seekable progress bar, prev / play / next, like ❤️ / dislike 👎 (dislike also skips), volume.
 - **Track radio** — the radio button starts a wave seeded by the current track («слушать похожее»); press it again to reset the filter and return to your regular My Wave.
 - **Full browser mode** — the ↗ button (and a menu item) opens the current track's page on music.yandex.ru in your default browser, pausing local playback so the two don't overlap.

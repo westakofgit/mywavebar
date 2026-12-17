@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.13.1"
+let APP_VERSION = "0.13.2"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -3801,15 +3801,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(autoplay)
         menu.addItem(withTitle: isPinned ? "Прикрепить обратно в меню-бар" : "Открепить в плавающий виджет",
                      action: #selector(menuPin), keyEquivalent: "").target = self
-        let styleItem = menu.addItem(withTitle: "Вид в строке меню", action: nil, keyEquivalent: "")
-        let styles = NSMenu(title: styleItem.title)
-        let cover = styles.addItem(withTitle: "Обложка", action: #selector(menuToggleTrayCover), keyEquivalent: "")
+        let cover = menu.addItem(withTitle: "Обложка в строке меню", action: #selector(menuToggleTrayCover), keyEquivalent: "")
         cover.target = self
         cover.state = showTrayCover ? .on : .off
-        let title = styles.addItem(withTitle: "Название трека", action: #selector(menuToggleTrayTitle), keyEquivalent: "")
+        let title = menu.addItem(withTitle: "Название трека в строке меню", action: #selector(menuToggleTrayTitle), keyEquivalent: "")
         title.target = self
         title.state = showTrayTitle ? .on : .off
-        styleItem.submenu = styles
         if Bundle.main.bundlePath.hasSuffix(".app") {
             let loginItem = NSMenuItem(title: "Запускать при входе",
                                        action: #selector(menuToggleLaunchAtLogin), keyEquivalent: "")
