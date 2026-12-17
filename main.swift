@@ -4,7 +4,7 @@
 // (тот же, что у yandex-music-downloader/ymdl.py), стрим mp3 через AVPlayer.
 // Токен ищется в: $YANDEX_MUSIC_TOKEN → ~/.config/ymdl/token → ~/.secrets/yandex-music.
 //
-// UI: иконка+трек+время в трее; левый клик — попап с обложкой/контролами;
+// UI: обложка, название и индикатор в трее; левый клик — попап с обложкой/контролами;
 // Правый клик открывает меню, в котором можно включить плавающий виджет.
 
 import AppKit
@@ -12,10 +12,12 @@ import AVFoundation
 import Combine
 import CryptoKit
 import MediaPlayer
+import MediaToolbox
+import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.13.3"
+let APP_VERSION = "0.14.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -873,6 +875,162 @@ private struct PlaybackSnapshot: Codable {
     let history: [Track]
 }
 
+// MARK: - Четыре полосы по декодированному звуку текущего AVPlayerItem
+
+private final class TrackMeter {
+    typealias Bands = SIMD4<Float>
+
+    // Четыре полосовых фильтра второго порядка, отдельная память для каждого канала.
+    private struct Filters {
+        var b = Bands.zero, a1 = Bands.zero, a2 = Bands.zero
+        var z1 = Bands.zero, z2 = Bands.zero
+
+        init(rate: Double) {
+            let edges = [30.0, 160, 600, 3500, min(16000, rate * 0.47)]
+            for i in 0..<4 {
+                let low = tan(.pi * edges[i] / rate)
+                let high = tan(.pi * edges[i + 1] / rate)
+                let width = high - low
+                let scale = 1 + width + low * high
+                b[i] = Float(width / scale)
+                a1[i] = Float(2 * (low * high - 1) / scale)
+                a2[i] = Float((1 - width + low * high) / scale)
+            }
+        }
+
+        mutating func power(_ sample: Float) -> Bands {
+            let input = b * sample
+            let output = input + z1
+            z1 = z2 - a1 * output
+            z2 = -input - a2 * output
+            return output * output
+        }
+    }
+
+    // AVPlayer декодирует с опережением. Храним только уровни с метками времени.
+    private struct Window: Sendable {
+        var time: Double = .nan
+        var power = Bands.zero
+    }
+    private let windows = OSAllocatedUnfairLock(initialState: [Window](repeating: Window(), count: 256))
+    private var next = 0
+    private var rate: Double = 0
+    private var sampleBytes = 0
+    private var left = Filters(rate: 44100), right = Filters(rate: 44100)
+    private var sum = Bands.zero
+    private var count = 0
+    private var windowLength = 0
+
+    private func prepare(_ format: AudioStreamBasicDescription) {
+        rate = 0
+        let flags = format.mFormatFlags
+        guard format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate >= 8000,
+              flags & kAudioFormatFlagIsBigEndian == 0 else { return }
+        if flags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32 { sampleBytes = 4 }
+        else if flags & kAudioFormatFlagIsSignedInteger != 0, format.mBitsPerChannel == 16 { sampleBytes = 2 }
+        else { return }
+        let channels = flags & kAudioFormatFlagIsNonInterleaved == 0 ? Int(format.mChannelsPerFrame) : 1
+        guard format.mBytesPerFrame == channels * sampleBytes else { return }
+        rate = format.mSampleRate
+        left = Filters(rate: rate)
+        right = left
+        sum = .zero
+        count = 0
+        windowLength = Int(rate / 50)
+    }
+
+    private func measure(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, start: Double) {
+        guard rate > 0, frames > 0, !buffers.isEmpty,
+              let l = buffers[0].mData else { return }
+        let stride = Int(buffers[0].mNumberChannels)
+        let bytes = sampleBytes
+        guard stride > 0, frames * stride <= Int(buffers[0].mDataByteSize) / bytes else { return }
+        var r: UnsafeMutableRawPointer?
+        if stride > 1 { r = l.advanced(by: bytes) }
+        else if buffers.count > 1, frames <= Int(buffers[1].mDataByteSize) / bytes {
+            r = buffers[1].mData
+        }
+        func sample(_ data: UnsafeMutableRawPointer, _ offset: Int) -> Float {
+            if bytes == 4 { return data.load(fromByteOffset: offset, as: Float.self) }
+            return Float(data.load(fromByteOffset: offset, as: Int16.self)) / 32768
+        }
+        for i in 0..<frames {
+            let offset = i * stride * bytes
+            sum += left.power(sample(l, offset))
+            if let r { sum += right.power(sample(r, offset)) }
+            count += 1
+            if count == windowLength {
+                let window = Window(time: start + Double(i - count / 2) / rate,
+                                    power: sum / Float(count * (r == nil ? 1 : 2)))
+                let slot = next
+                // Никогда не ждём отрисовку в аудиопотоке.
+                _ = windows.withLockIfAvailable { $0[slot] = window }
+                next = (slot + 1) % 256
+                sum = .zero
+                count = 0
+            }
+        }
+    }
+
+    func levels(at time: Double) -> Bands {
+        var peak = windows.withLock { history in
+            var result = Bands.zero
+            for window in history where window.time >= time - 0.055 && window.time <= time + 0.015 {
+                for i in 0..<4 { result[i] = max(result[i], window.power[i]) }
+            }
+            return result
+        }
+        let gain = Bands(0, 3, 6, 9)
+        for i in 0..<4 {
+            let db = 10 * log10(max(peak[i], 1e-8)) + gain[i]
+            let level = min(1, max(0, (db + 55) / 46))
+            peak[i] = level * level
+        }
+        return peak
+    }
+
+    func install(on item: AVPlayerItem, track: AVAssetTrack) -> Bool {
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: Unmanaged.passUnretained(self).toOpaque(),
+            init: { _, info, storage in
+                guard let info else { return }
+                storage.pointee = Unmanaged<TrackMeter>.fromOpaque(info).retain().toOpaque()
+            },
+            finalize: { tap in
+                Unmanaged<TrackMeter>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
+            },
+            prepare: { tap, _, format in
+                let meter = Unmanaged<TrackMeter>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                meter.prepare(format.pointee)
+            },
+            unprepare: nil,
+            process: { tap, frames, _, buffers, written, flags in
+                var range = CMTimeRange.invalid
+                let status = MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flags, &range, written)
+                guard status == noErr else { written.pointee = 0; return }
+                let meter = Unmanaged<TrackMeter>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                meter.measure(UnsafeMutableAudioBufferListPointer(buffers), frames: written.pointee, start: range.start.seconds)
+            })
+        let input = AVMutableAudioMixInputParameters(track: track)
+        #if compiler(>=6.2)
+        var tap: MTAudioProcessingTap?
+        guard MTAudioProcessingTapCreate(nil, &callbacks, kMTAudioProcessingTapCreationFlag_PreEffects, &tap) == noErr,
+              let tap else { return false }
+        input.audioTapProcessor = tap
+        #else
+        var tap: Unmanaged<MTAudioProcessingTap>?
+        guard MTAudioProcessingTapCreate(nil, &callbacks, kMTAudioProcessingTapCreationFlag_PreEffects, &tap) == noErr,
+              let tap else { return false }
+        input.audioTapProcessor = tap.takeRetainedValue()
+        #endif
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [input]
+        item.audioMix = mix
+        return true
+    }
+}
+
 @MainActor
 final class PlayerModel: ObservableObject {
     enum Destination {
@@ -897,6 +1055,9 @@ final class PlayerModel: ObservableObject {
     @Published var likedIds: Set<String> = []
     @Published var dislikedIds: Set<String> = []
     @Published private(set) var favorites: TrackList?
+    private var preferredLibraryHeight = CGFloat(UserDefaults.standard.object(forKey: "libraryHeight") as? Double ?? 262)
+    private var libraryLimit: CGFloat = 620
+    @Published private(set) var libraryHeight: CGFloat = 262
     @Published private(set) var activeList: TrackList?
     @Published private(set) var listIndex = 0
     @Published private(set) var startingList: TrackList?
@@ -929,6 +1090,8 @@ final class PlayerModel: ObservableObject {
 
     private var client: YMClient?
     private let player = AVPlayer()
+    private var meter: TrackMeter?
+    var meterLevels: SIMD4<Float> { meter?.levels(at: player.currentTime().seconds) ?? .zero }
     private var queue: [Track] = []
     private var history: [Track] = []
     private var batchId: String?
@@ -947,12 +1110,31 @@ final class PlayerModel: ObservableObject {
     var isTrackStation: Bool { station != DEFAULT_STATION }
 
     init() {
+        libraryHeight = min(libraryLimit, max(180, preferredLibraryHeight))
         player.volume = volume
         setupRemoteCommands()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
         timer?.tolerance = 0.2
+    }
+
+    // Уменьшение на невысоком экране не меняет сохранённую высоту.
+    func fitLibrary(remaining: CGFloat) {
+        libraryLimit = max(120, min(620, floor(libraryHeight + remaining)))
+        let height = min(libraryLimit, max(180, preferredLibraryHeight))
+        if height != libraryHeight { libraryHeight = height }
+    }
+
+    func resizeLibrary(to height: CGFloat) {
+        let target = min(libraryLimit, max(180, height.rounded()))
+        guard target != libraryHeight else { return }
+        preferredLibraryHeight = target
+        libraryHeight = target
+    }
+
+    func saveLibraryHeight() {
+        UserDefaults.standard.set(Double(preferredLibraryHeight), forKey: "libraryHeight")
     }
 
     // MARK: bootstrap / token
@@ -1541,6 +1723,7 @@ final class PlayerModel: ObservableObject {
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
+        meter = nil
     }
 
     private func play(track: Track, at offset: Double = 0) {
@@ -1560,6 +1743,12 @@ final class PlayerModel: ObservableObject {
                 let url = try await c.directURL(trackId: track.id)
                 guard itemID == ticket else { return }
                 let item = AVPlayerItem(url: url)
+                let audio = try? await item.asset.loadTracks(withMediaType: .audio).first
+                guard itemID == ticket else { return }
+                if let audio {
+                    let analyzer = TrackMeter()
+                    if analyzer.install(on: item, track: audio) { meter = analyzer }
+                }
                 endObserver = NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
                 ) { [weak self] _ in
@@ -1712,9 +1901,11 @@ final class PlayerModel: ObservableObject {
     }
 
     func setVolume(_ v: Float) {
-        volume = v
-        player.volume = v
-        UserDefaults.standard.set(v, forKey: "volume")
+        let level = min(1, max(0, v))
+        guard level != volume else { return }
+        volume = level
+        player.volume = level
+        UserDefaults.standard.set(level, forKey: "volume")
     }
 
     // MARK: tick / now playing
@@ -1798,11 +1989,15 @@ struct BarSlider: View {
     @Binding var value: Double
     var total: Double
     var tint: Color = .white
+    var showsTime = false
     var onEditingChanged: (Bool) -> Void = { _ in }
-    @State private var hovering = false
+    @State private var hoverX: CGFloat?
+    @GestureState private var dragX: CGFloat?
+    private var hovering: Bool { hoverX != nil || dragX != nil }
 
     var body: some View {
         GeometryReader { geo in
+            let width = max(geo.size.width, 1)
             let frac = total > 0 ? Swift.min(Swift.max(value / total, 0), 1) : 0
             ZStack(alignment: .leading) {
                 Capsule().fill(tint.opacity(0.22))
@@ -1811,17 +2006,39 @@ struct BarSlider: View {
             .frame(height: hovering ? 6 : 4)
             .frame(maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
+            .overlay {
+                if showsTime, let pointer = dragX ?? hoverX {
+                    let x = min(width, max(0, pointer))
+                    Circle().fill(.white).frame(width: 8, height: 8)
+                        .position(x: x, y: geo.size.height / 2)
+                        .allowsHitTesting(false)
+                    Text(fmtTime(Double(x / width) * total))
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.black.opacity(0.85), in: Capsule())
+                        .fixedSize()
+                        .position(x: x, y: -8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point): hoverX = point.x
+                case .ended: hoverX = nil
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($dragX) { g, position, _ in position = g.location.x }
                     .onChanged { g in
                         onEditingChanged(true)
-                        value = Swift.max(0, Swift.min(total, Double(g.location.x / geo.size.width) * total))
+                        value = Swift.max(0, Swift.min(total, Double(g.location.x / width) * total))
                     }
                     .onEnded { _ in onEditingChanged(false) }
             )
         }
         .frame(height: 16)
-        .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.15), value: hovering)
     }
 }
@@ -1918,8 +2135,16 @@ struct MusicPinButton: View {
     }
 }
 
+private struct HoveredPinBounds: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct MusicPinStrip: View {
     @ObservedObject var model: PlayerModel
+    @State private var hoveredPin: String?
     private let columns = [GridItem(.adaptive(minimum: 34, maximum: 34), spacing: 9)]
 
     var body: some View {
@@ -1930,6 +2155,23 @@ struct MusicPinStrip: View {
                 if model.pinsFailed { retry }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .overlayPreferenceValue(HoveredPinBounds.self) { anchor in
+                if let anchor, let pin = pins.first(where: { $0.id == hoveredPin }) {
+                    GeometryReader { geo in
+                        let tile = geo[anchor]
+                        let width = min(180, geo.size.width)
+                        let x = min(geo.size.width - width / 2, max(width / 2, tile.midX))
+                        Text(pin.title)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1).foregroundColor(.white)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.black.opacity(0.9), in: Capsule())
+                            .frame(width: width, alignment: tile.midX < x ? .leading : (tile.midX > x ? .trailing : .center))
+                            .position(x: x, y: tile.minY - 15)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
             .padding(.horizontal, 14).padding(.vertical, 8)
         } else if model.pinsFailed {
             Divider().opacity(0.55)
@@ -1959,11 +2201,17 @@ struct MusicPinStrip: View {
             }
             .frame(width: 34, height: 34)
             .clipShape(shape)
-            .overlay(shape.strokeBorder(.white.opacity(0.15), lineWidth: 0.75))
+            .overlay(shape.strokeBorder(.white.opacity(hoveredPin == pin.id ? 0.5 : 0.15), lineWidth: 0.75))
+            .scaleEffect(hoveredPin == pin.id ? 1.1 : 1)
+            .animation(.easeOut(duration: 0.16), value: hoveredPin == pin.id)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(pin.title)
+        .anchorPreference(key: HoveredPinBounds.self, value: .bounds) { hoveredPin == pin.id ? $0 : nil }
+        .onHover { inside in
+            if inside { hoveredPin = pin.id }
+            else if hoveredPin == pin.id { hoveredPin = nil }
+        }
         .accessibilityLabel("Открыть «\(pin.title)»")
         .contextMenu {
             Button("Слушать «\(pin.title)»") { model.openMusicPin(pin, play: true) }
@@ -1974,6 +2222,45 @@ struct MusicPinStrip: View {
                 .disabled(model.changingPin != nil || model.loadingPins)
         }
     }
+}
+
+struct LibraryResizeGrip: NSViewRepresentable {
+    let model: PlayerModel
+
+    final class Handle: NSView {
+        weak var model: PlayerModel?
+        private var startY: CGFloat = 0
+        private var startHeight: CGFloat = 0
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeUpDown) }
+
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.white.withAlphaComponent(0.32).setFill()
+            let rect = NSRect(x: bounds.midX - 17, y: bounds.midY - 1.5, width: 34, height: 3)
+            NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            startY = NSEvent.mouseLocation.y
+            startHeight = model?.libraryHeight ?? 262
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            model?.resizeLibrary(to: startHeight + startY - NSEvent.mouseLocation.y)
+        }
+
+        override func mouseUp(with event: NSEvent) { model?.saveLibraryHeight() }
+    }
+
+    func makeNSView(context: Context) -> Handle {
+        let view = Handle(frame: .zero)
+        view.toolTip = "Потяните, чтобы изменить высоту списка"
+        return view
+    }
+
+    func updateNSView(_ view: Handle, context: Context) { view.model = model }
 }
 
 struct LibraryView: View {
@@ -1998,6 +2285,7 @@ struct LibraryView: View {
     @Binding var section: String
     private var tab: Tab? { Tab(rawValue: section) }
     @State private var hovered: Tab?
+    @State private var waveHovered = false
     @State private var playlists: [YMPlaylist]?
     @State private var playlistError: String?
     @State private var selected: TrackList?
@@ -2006,43 +2294,69 @@ struct LibraryView: View {
     @State private var results: TrackList?
     @FocusState private var searching: Bool
 
+    private var myWaveButton: some View {
+        let personal = model.current != nil && model.activeList == nil && !model.isTrackStation
+        let resume = personal && !model.isPlaying
+        let label = resume ? "Продолжить Мою волну" : (personal ? "Перезапустить Мою волну" : "Запустить Мою волну")
+        return Button {
+            if resume, case .paused = model.phase { model.togglePlay() }
+            else { model.resetToMyWave() }
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(waveGradient)
+                    .frame(height: 13)
+                Text("Моя волна").font(.system(size: 10, weight: .regular)).lineLimit(1)
+                    .foregroundColor(.white.opacity(personal || waveHovered ? 1 : 0.78))
+            }
+            .frame(width: 58, height: 38)
+            .background(.white.opacity(waveHovered ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { waveHovered = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Divider().opacity(0.55)
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                myWaveButton
                 ForEach(Tab.allCases, id: \.self) { item in
+                    let active = tab == item && model.destinations.isEmpty
                     Button {
-                        let collapse = model.destinations.isEmpty && tab == item
                         model.destinations.removeAll()
-                        section = collapse ? "" : item.rawValue
+                        section = active ? "" : item.rawValue
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: item.symbol).frame(height: 13)
-                            Text(item.rawValue).font(.system(size: 10.5, weight: .medium))
-                                .lineLimit(1).minimumScaleFactor(0.9)
+                            Text(item.rawValue).font(.system(size: 10, weight: .regular))
+                                .lineLimit(1).minimumScaleFactor(0.88)
                         }
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.white.opacity(tab == item || hovered == item ? 1 : 0.72))
+                        .foregroundColor(active ? Color(red: 1, green: 0.69, blue: 0.84) : .white.opacity(hovered == item ? 1 : 0.76))
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background {
-                            if tab == item && model.destinations.isEmpty { RoundedRectangle(cornerRadius: 9).fill(waveGradient) }
+                            if active { RoundedRectangle(cornerRadius: 9).fill(waveGradient).opacity(0.2) }
                             else if hovered == item { RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.1)) }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .onHover { hovered = $0 ? item : nil }
-                    .help(tab == item && model.destinations.isEmpty ? "Свернуть" : item.rawValue)
+                    .help(active ? "Свернуть" : item.rawValue)
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 6)
             .padding(.vertical, 7)
             MusicPinStrip(model: model)
             if let destination = model.destinations.last {
                 quickPage(destination)
-                    .frame(height: 262, alignment: .top)
+                    .frame(height: model.libraryHeight, alignment: .top)
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
             } else if section == "queue", let list = model.activeList {
                 VStack(spacing: 6) {
                     HStack(spacing: 4) {
@@ -2057,9 +2371,8 @@ struct LibraryView: View {
                     }
                     TrackRows(model: model, list: list, showingQueue: true).id(list.id)
                 }
-                .frame(height: 262, alignment: .top)
+                .frame(height: model.libraryHeight, alignment: .top)
                 .padding(.horizontal, 10)
-                .padding(.bottom, 10)
             } else if let tab {
                 VStack(spacing: 6) {
                     switch tab {
@@ -2108,12 +2421,17 @@ struct LibraryView: View {
                         }
                     }
                 }
-                .frame(height: 262, alignment: .top)
+                .frame(height: model.libraryHeight, alignment: .top)
                 .padding(.horizontal, 10)
-                .padding(.bottom, 10)
+            }
+            if !model.destinations.isEmpty || tab != nil || (section == "queue" && model.activeList != nil) {
+                LibraryResizeGrip(model: model).frame(maxWidth: .infinity).frame(height: 14)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model.libraryHeight) { _ in
+            DispatchQueue.main.async { model.onTick?() }
+        }
         .onChange(of: section) { _ in
             artistTracks = nil
             DispatchQueue.main.async { model.onTick?() }
@@ -2931,7 +3249,12 @@ struct TrackRows: View {
 
 struct PlayerView: View {
     @ObservedObject var model: PlayerModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playHovering = false
+    @State private var playerHovering = false
+    @State private var volumeHovering = false
+    @State private var editingVolume = false
+    @State private var backdrop: NSImage?
     @AppStorage("librarySection") private var section = ""
     @AppStorage("playlistExpanded") private var playlistExpanded = false
 
@@ -2954,14 +3277,28 @@ struct PlayerView: View {
         .background(backgroundLayer)
         .overlay(alignment: .topTrailing) {
             if model.current != nil {
-                HoverIcon(
-                    symbol: "arrow.up.forward.app.fill", size: 10,
-                    help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
-                ) { model.openInBrowser() }
+                HStack(spacing: 2) {
+                    HoverIcon(
+                        symbol: "arrow.up.forward.app.fill", size: 10,
+                        help: "Открыть трек на music.yandex.ru (плеер встанет на паузу)"
+                    ) { model.openInBrowser() }
+                    .opacity(playerHovering ? 1 : 0)
+                    .allowsHitTesting(playerHovering)
+                    .animation(.easeOut(duration: 0.15), value: playerHovering)
+                    HoverIcon(
+                        symbol: "dot.radiowaves.left.and.right", size: 12,
+                        color: model.isTrackStation ? Color(red: 0.95, green: 0.45, blue: 0.75) : .white,
+                        help: model.isTrackStation ? "Вернуться к Моей волне" : "Запустить волну по этому треку"
+                    ) {
+                        if model.isTrackStation { model.resetToMyWave() }
+                        else { model.startWaveFromCurrent() }
+                    }
+                }
                 .padding(4)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onHover { playerHovering = $0 }
         .environment(\.colorScheme, .dark)
         .onChange(of: section) { value in
             if value == "queue" { playlistExpanded = true }
@@ -2986,17 +3323,28 @@ struct PlayerView: View {
                          Color(red: 0.08, green: 0.08, blue: 0.11)],
                 startPoint: .top, endPoint: .bottom
             )
-            if let img = model.artwork {
+            if let img = backdrop {
                 Image(nsImage: img)
                     .resizable()
                     .scaledToFill()
-                    .blur(radius: 55)
-                    .saturation(1.5)
-                    .opacity(0.55)
-                Color.black.opacity(0.30)
+                    .blur(radius: 50)
+                    .saturation(1.75)
+                    .opacity(0.65)
+                    .id(ObjectIdentifier(img))
+                    .transition(.opacity)
+                LinearGradient(colors: [.black.opacity(0.27), .black.opacity(0.43)],
+                               startPoint: .top, endPoint: .bottom)
             }
         }
         .clipped()
+        .task(id: model.artwork.map { ObjectIdentifier($0) }) {
+            // Сохраняем предыдущий фон, пока загружается обложка следующей песни.
+            if model.artwork == nil && backdrop != nil && model.hasToken {
+                try? await Task.sleep(nanoseconds: 650_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.45)) { backdrop = model.artwork }
+        }
     }
 
     // MARK: волна ещё не запущена
@@ -3057,8 +3405,10 @@ struct PlayerView: View {
                             .font(.system(size: 11.5))
                             .foregroundColor(.white.opacity(0.7))
                     }
-                    if let album = model.current?.album, !album.isEmpty, album != model.activeList?.title {
-                        Text(album)
+                    if let track = model.current, !track.album.isEmpty, track.album != model.activeList?.title,
+                       track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .localizedCaseInsensitiveCompare(track.title.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+                        Text(track.album)
                             .font(.system(size: 10))
                             .foregroundColor(.white.opacity(0.4))
                             .lineLimit(1)
@@ -3090,7 +3440,8 @@ struct PlayerView: View {
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 40)
             }
             .contentShape(Rectangle())
             .contextMenu {
@@ -3141,6 +3492,7 @@ struct PlayerView: View {
                     set: { model.elapsed = $0 }
                 ),
                 total: dur,
+                showsTime: true,
                 onEditingChanged: { editing in
                     model.isScrubbing = editing
                     if !editing { model.seek(to: model.elapsed) }
@@ -3183,44 +3535,53 @@ struct PlayerView: View {
                 }
             }
 
-            Spacer()
-
-            HoverIcon(symbol: "backward.fill", size: 15,
-                      disabled: model.current == nil, help: "Назад") { model.prev() }
-
-            playButton.padding(.horizontal, model.activeList == nil ? 12 : 7)
-
-            HoverIcon(symbol: "forward.fill", size: 15,
-                      disabled: !model.hasToken, help: "Дальше") { model.next() }
-
-            Spacer()
-
-            HoverIcon(
-                symbol: "dot.radiowaves.left.and.right",
-                size: 12,
-                color: model.isTrackStation ? Color(red: 0.95, green: 0.45, blue: 0.75) : .white,
-                disabled: model.current == nil,
-                help: model.isTrackStation
-                    ? "Сбросить фильтр — вернуть Мою волну"
-                    : "Запустить волну по этому треку"
-            ) {
-                if model.isTrackStation { model.resetToMyWave() }
-                else { model.startWaveFromCurrent() }
+            Spacer(minLength: 0)
+            volumeControl
+        }
+        .frame(maxWidth: .infinity, minHeight: 40)
+        .overlay {
+            HStack(spacing: 12) {
+                HoverIcon(symbol: "backward.fill", size: 15,
+                          disabled: model.current == nil, help: "Назад") { model.prev() }
+                playButton
+                HoverIcon(symbol: "forward.fill", size: 15,
+                          disabled: !model.hasToken, help: "Дальше") { model.next() }
             }
+        }
+    }
 
-            HStack(spacing: 5) {
-                Image(systemName: volumeSymbol)
-                    .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.55))
-                    .frame(width: 14)
-                BarSlider(
-                    value: Binding(
-                        get: { Double(model.volume) },
-                        set: { model.setVolume(Float($0)) }
-                    ),
-                    total: 1.0
-                )
-                .frame(width: 56)
+    private var volumeControl: some View {
+        let expanded = volumeHovering || editingVolume
+        return HStack(spacing: 0) {
+            BarSlider(
+                value: Binding(
+                    get: { Double(model.volume) },
+                    set: { model.setVolume(Float($0)) }
+                ),
+                total: 1,
+                onEditingChanged: { editingVolume = $0 }
+            )
+            .frame(width: 60)
+            .frame(width: expanded ? 60 : 0, alignment: .trailing)
+            .clipped()
+            .opacity(expanded ? 1 : 0)
+            .allowsHitTesting(expanded)
+            Image(systemName: volumeSymbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.white.opacity(expanded ? 1 : 0.75))
+                .frame(width: 28, height: 30)
+        }
+        .contentShape(Rectangle())
+        .onHover { volumeHovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: expanded)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Громкость плеера")
+        .accessibilityValue("\(Int((model.volume * 100).rounded()))%")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: model.setVolume(model.volume + 0.05)
+            case .decrement: model.setVolume(model.volume - 0.05)
+            @unknown default: break
             }
         }
     }
@@ -3245,7 +3606,7 @@ struct PlayerView: View {
         .buttonStyle(.plain)
         .onHover { playHovering = $0 }
         .animation(.spring(response: 0.25, dampingFraction: 0.6), value: playHovering)
-        .help("Play/Pause")
+        .help(model.isPlaying ? "Пауза" : "Воспроизвести")
     }
 
     private var volumeSymbol: String {
@@ -3370,11 +3731,11 @@ func isNewerVersion(_ tag: String) -> Bool {
 
 // MARK: - App delegate
 
-private func meterImage(_ frame: Int?) -> NSImage {
+private func meterImage(_ heights: SIMD4<Float>?) -> NSImage {
     let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
         NSColor.black.setFill()
         // На паузе оставляем ту же ширину, чтобы обложка и текст не сдвигались.
-        guard let frame else {
+        guard let heights else {
             let play = NSBezierPath()
             play.move(to: NSPoint(x: 4.5, y: 3))
             play.line(to: NSPoint(x: 15, y: 9))
@@ -3386,10 +3747,8 @@ private func meterImage(_ frame: Int?) -> NSImage {
             play.stroke()
             return true
         }
-        let phase = Double(frame) * 2 * Double.pi / 30
         for i in 0..<4 {
-            let amplitude = sin(phase * [2.0, 3.0, 2.0, 4.0][i] + Double(i) * 2.3)
-            let height = (8.5 + 4.5 * amplitude + 1.5 * sin(phase + Double(i))).rounded()
+            let height = CGFloat(heights[i])
             let rect = NSRect(x: 1 + 4.5 * CGFloat(i), y: (18 - height) / 2, width: 2.5, height: height)
             NSBezierPath(roundedRect: rect, xRadius: 1.25, yRadius: 1.25).fill()
         }
@@ -3408,9 +3767,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var isPinned = UserDefaults.standard.bool(forKey: "pinned")
     var clickMonitorGlobal: Any?
     var clickMonitorLocal: Any?
+    private var trayInputMonitor: Any?
     var pendingRelease: GHRelease?   // найденное обновление (новее APP_VERSION)
 
     func applicationWillTerminate(_ note: Notification) {
+        if let trayInputMonitor { NSEvent.removeMonitor(trayInputMonitor) }
         model.savePlayback()
     }
 
@@ -3421,6 +3782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusClicked(_:))
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        installTrayInputMonitor()
 
         model.onTick = { [weak self] in self?.refreshTitle() }
         model.bootstrap()
@@ -3441,9 +3803,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var showTrayCover = UserDefaults.standard.object(forKey: "showTrayCover") as? Bool ?? true
     private var showTrayTitle = UserDefaults.standard.bool(forKey: "showTrayTitle")
-    private lazy var meterFrames = (0..<30).map { meterImage($0) }
     private lazy var playIcon = meterImage(nil)
-    private var meterFrame = 0
+    private lazy var stillMeter = meterImage(SIMD4(6, 12, 9, 5))
+    private var levels = SIMD4<Float>.zero
+    private var drawnHeights = SIMD4<Float>.zero
     private var meterTimer: Timer?
     private var coverSource: NSImage?
     private var displayedTitle: String?
@@ -3453,17 +3816,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard running else {
             meterTimer?.invalidate()
             meterTimer = nil
+            levels = .zero
+            drawnHeights = .zero
             return
         }
         guard meterTimer == nil else { return }
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.meterTimer != nil else { return }
-                self.meterFrame = (self.meterFrame + 1) % self.meterFrames.count
-                self.statusItem.button?.image = self.meterFrames[self.meterFrame]
+                self.drawMeter()
             }
         }
-        meterTimer?.tolerance = 0.015
+        timer.tolerance = 0.005
+        meterTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        drawMeter()
+    }
+
+    private func drawMeter() {
+        let target = model.meterLevels
+        var heights = SIMD4<Float>.zero
+        for i in 0..<4 {
+            let delta = target[i] - levels[i]
+            levels[i] += delta * (delta > 0 ? 0.80 : 0.21)
+            heights[i] = 2.5 + (25 * levels[i]).rounded() / 2
+        }
+        guard heights != drawnHeights else { return }
+        drawnHeights = heights
+        statusItem.button?.image = meterImage(heights)
     }
 
     private func trayCover(_ art: NSImage) -> NSImage {
@@ -3501,11 +3881,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.imagePosition = details.length == 0 ? .imageOnly : .imageRight
     }
 
+    private func playerSize(_ content: NSView, availableHeight: CGFloat?) -> NSSize {
+        var size = content.fittingSize
+        if let availableHeight, availableHeight > 100, size.height > 10 {
+            model.fitLibrary(remaining: availableHeight - size.height)
+            size.height = min(size.height, availableHeight)
+        }
+        return size
+    }
+
     func refreshTitle() {
         guard let btn = statusItem.button else { return }
         animateMeter(model.playbackAdvancing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         switch model.phase {
-        case .playing: btn.image = meterFrames[meterFrame]
+        case .playing:
+            if meterTimer == nil { btn.image = stillMeter }
         case .paused, .idle: btn.image = playIcon
         case .loading: btn.image = model.current == nil ? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil) : playIcon
         case .needToken: btn.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
@@ -3518,8 +3908,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // окна подстраиваем под высоту контента (token-view ↔ плеер)
         if let p = panel, p.isVisible, let cv = p.contentView {
-            let fit = cv.fittingSize
-            if fit.height > 10, abs(cv.frame.height - fit.height) > 2 {
+            let fit = playerSize(cv, availableHeight: p.screen.map { $0.visibleFrame.height - 12 })
+            if fit.height > 10, abs(cv.frame.height - fit.height) > 0.5 {
                 let top = p.frame.maxY
                 p.setContentSize(fit)
                 let bottom = p.screen?.visibleFrame.minY ?? p.frame.minY
@@ -3527,8 +3917,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         if let a = anchored, a.isVisible, let cv = a.contentView {
-            let fit = cv.fittingSize
-            if fit.height > 10, abs(a.frame.height - fit.height) > 2 {
+            let fit = playerSize(cv, availableHeight: a.screen.map { a.frame.maxY - $0.visibleFrame.minY - 8 })
+            if fit.height > 10, abs(a.frame.height - fit.height) > 0.5 {
                 let top = a.frame.maxY  // растём вниз, верх остаётся под иконкой
                 a.setContentSize(fit)
                 a.setFrameOrigin(NSPoint(x: a.frame.origin.x, y: top - fit.height))
@@ -3537,6 +3927,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: clicks
+
+    private func installTrayInputMonitor() {
+        trayInputMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.scrollWheel, .otherMouseDown, .otherMouseUp]
+        ) { [weak self] event in
+            guard let self, self.model.hasToken, self.statusItem.menu == nil,
+                  let button = self.statusItem.button, let window = button.window,
+                  window.convertToScreen(button.convert(button.bounds, to: nil)).contains(NSEvent.mouseLocation)
+            else { return event }
+
+            if event.type == .scrollWheel {
+                // Игнорируем инерцию трекпада и горизонтальные жесты.
+                let dy = event.scrollingDeltaY
+                guard event.momentumPhase.isEmpty, abs(dy) > abs(event.scrollingDeltaX) else { return event }
+                let delta = event.isDirectionInvertedFromDevice ? -dy : dy
+                let step: CGFloat = event.hasPreciseScrollingDeltas
+                    ? max(-0.05, min(0.05, delta / 300))
+                    : (delta > 0 ? 0.05 : -0.05)
+                self.model.setVolume(self.model.volume + Float(step))
+                return nil
+            }
+            guard event.buttonNumber == 2 else { return event }
+            if event.type == .otherMouseDown { self.model.togglePlay() }
+            return nil
+        }
+    }
 
     @objc func statusClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
@@ -3566,7 +3982,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let btn = statusItem.button, let btnWindow = btn.window else { return }
 
         let hv = makeHostingView()
-        var size = hv.fittingSize
+        let btnRect = btnWindow.convertToScreen(btn.convert(btn.bounds, to: nil))
+        var size = playerSize(hv, availableHeight: btnWindow.screen.map { btnRect.minY - $0.visibleFrame.minY - 14 })
         if size.width < 10 { size = NSSize(width: 340, height: 160) }
 
         let p = AnchoredPanel(
@@ -3583,7 +4000,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.contentView = hv
 
         // позиция: по центру под иконкой, с зажимом в границы экрана
-        let btnRect = btnWindow.convertToScreen(btn.convert(btn.bounds, to: nil))
         var x = btnRect.midX - size.width / 2
         if let screen = btnWindow.screen ?? NSScreen.main {
             x = Swift.min(Swift.max(x, screen.visibleFrame.minX + 8),
@@ -3649,7 +4065,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel?.contentView = hv
         }
         if let p = panel {
-            let fit = hv.fittingSize
+            let fit = playerSize(hv, availableHeight: p.screen.map { $0.visibleFrame.height - 12 })
             if fit.height > 10 { p.setContentSize(fit) }
             p.orderFrontRegardless()
         }
