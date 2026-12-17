@@ -15,7 +15,7 @@ import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.11.0"
+let APP_VERSION = "0.12.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -239,6 +239,85 @@ enum LibraryFavorite {
     }
 }
 
+/// Закрепления в Яндекс Музыке не зависят от отметок «Нравится».
+struct MusicPin: Identifiable {
+    let source: TrackList.Source
+    let id: String
+    let kind: String
+    let parameters: [String: Int]
+    let title: String
+    let imageURL: URL?
+
+    init?(_ source: TrackList.Source, playlistImage: URL? = nil) {
+        self.source = source
+        switch source {
+        case .artist(let artist):
+            guard let number = Int(artist.id.value) else { return nil }
+            kind = "artist"
+            id = "artist:\(number)"
+            parameters = ["id": number]
+            title = artist.name
+            imageURL = artist.photoURL
+        case .album(let album):
+            guard let number = Int(album.id.value) else { return nil }
+            kind = "album"
+            id = "album:\(number)"
+            parameters = ["id": number]
+            title = album.name
+            imageURL = album.coverURL
+        case .playlist(let playlist):
+            guard let uid = playlist.ownerID.flatMap(Int.init),
+                  let number = playlist.kind.flatMap({ Int($0.value) }) else { return nil }
+            kind = "playlist"
+            id = "playlist:\(uid):\(number)"
+            parameters = ["uid": uid, "kind": number]
+            title = playlist.name
+            imageURL = playlistImage
+        default: return nil
+        }
+    }
+}
+
+private struct PinsResult: Decodable { let pins: [PinEntry] }
+
+private struct PinEntry: Decodable {
+    struct Cover: Decodable { let uri: String?; let itemsUri: [String]? }
+    struct Fields: Decodable {
+        let id, uid, kind: FlexID?
+        let name, title, playlistUuid, coverUri: String?
+        let cover: Cover?
+    }
+    enum CodingKeys: String, CodingKey { case type, data }
+    let pin: MusicPin?
+
+    init(from decoder: Decoder) throws {
+        // Неизвестный тип или недоступный объект не должен скрывать остальные закрепления.
+        guard let c = try? decoder.container(keyedBy: CodingKeys.self),
+              let type = try? c.decode(String.self, forKey: .type),
+              let data = try? c.decode(Fields.self, forKey: .data) else { pin = nil; return }
+        let uri = [data.cover?.uri, data.coverUri, data.cover?.itemsUri?.first]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        switch type {
+        case "artist_item", "artist":
+            guard let id = data.id, let name = data.name ?? data.title else { pin = nil; return }
+            pin = MusicPin(.artist(YMArtist(id: id, name: name, cover: nil, ogImage: uri)))
+        case "album_item", "album":
+            guard let id = data.id, let title = data.title else { pin = nil; return }
+            pin = MusicPin(.album(YMAlbum(id: id, title: title, version: nil, coverUri: uri,
+                                          releaseDate: nil, year: nil, trackCount: nil)))
+        case "playlist_item", "playlist":
+            let playlist = YMPlaylist(owner: nil, uid: data.uid, kind: data.kind,
+                                      playlistUuid: data.playlistUuid, title: data.title, trackCount: nil)
+            let image = uri.flatMap { raw -> URL? in
+                let path = raw.replacingOccurrences(of: "%%", with: "100x100")
+                return URL(string: path.hasPrefix("https://") ? path : "https://" + path)
+            }
+            pin = MusicPin(.playlist(playlist), playlistImage: image)
+        default: pin = nil
+        }
+    }
+}
+
 struct SavedPlaylist: Decodable { let playlist: YMPlaylist? }
 struct PlaylistContents: Decodable {
     let tracks: [TrackReference]?
@@ -447,6 +526,24 @@ final class YMClient {
     func savedPlaylists() async throws -> [YMPlaylist] {
         let saved = try await getJSON("/users/\(uid)/likes/playlists", as: [SavedPlaylist].self)
         return saved.compactMap(\.playlist)
+    }
+
+    func musicPins() async throws -> [MusicPin] {
+        let result = try await getJSON("/pins", as: PinsResult.self)
+        var seen = Set<String>()
+        return result.pins.compactMap(\.pin).filter { seen.insert($0.id).inserted }
+    }
+
+    func setMusicPin(_ pin: MusicPin, on: Bool) async throws -> MusicPin? {
+        guard let url = URL(string: API_BASE + "/pin/" + pin.kind) else { throw YMError.badResponse("pin") }
+        let data = try await request(url, method: on ? "PUT" : "DELETE", jsonBody: pin.parameters)
+        let decoder = JSONDecoder()
+        if on, let saved = try? decoder.decode(YMEnvelope<PinEntry>.self, from: data).result.pin,
+           saved.id == pin.id { return saved }
+        if !on, (try? decoder.decode(YMEnvelope<String>.self, from: data).result) == "ok" { return nil }
+        let saved = try await musicPins().first { $0.id == pin.id }
+        guard (saved != nil) == on else { throw YMError.badResponse("изменение закреплений не подтверждено") }
+        return saved
     }
 
     func setFavorite(_ kind: FavoriteKind, id: String, on: Bool) async throws {
@@ -822,6 +919,10 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var favoriteErrors = Set<FavoriteKind>()
     @Published private(set) var pendingFavorites = Set<String>()
     private var loadingFavorites = Set<FavoriteKind>()
+    @Published private(set) var musicPins: [MusicPin]?
+    @Published private(set) var pinsFailed = false
+    @Published private(set) var loadingPins = false
+    @Published private(set) var changingPin: String?
     private var lastSavedSecond = 0
 
     var onTick: (() -> Void)?   // AppDelegate обновляет тайтл в трее
@@ -839,6 +940,7 @@ final class PlayerModel: ObservableObject {
     private var itemID = UUID()
 
     var isPlaying: Bool { if case .playing = phase { return true }; return false }
+    var playbackAdvancing: Bool { isPlaying && player.timeControlStatus == .playing }
     var hasToken: Bool { client != nil }
     var currentLiked: Bool { current.map { likedIds.contains($0.id) } ?? false }
     var currentDisliked: Bool { current.map { dislikedIds.contains($0.id) } ?? false }
@@ -873,6 +975,10 @@ final class PlayerModel: ObservableObject {
         favoriteErrors.removeAll()
         pendingFavorites.removeAll()
         loadingFavorites.removeAll()
+        musicPins = nil
+        pinsFailed = false
+        loadingPins = false
+        changingPin = nil
         stopItem()
         startingList = nil
         clearShuffle()
@@ -918,6 +1024,7 @@ final class PlayerModel: ObservableObject {
                 favorites = TrackList(client: c, source: .favorites, entries: liked)
                 phase = .idle
                 restorePlayback(for: c)
+                refreshMusicPins()
             } catch {
                 guard client === c else { return }
                 client = nil
@@ -989,6 +1096,65 @@ final class PlayerModel: ObservableObject {
         statusLine = state.ended ? "Конец списка" : ""
         loadArtwork(for: state.track)
         updateNowPlaying()
+    }
+
+    // MARK: Закрепления в Яндекс Музыке
+
+    func refreshMusicPins() {
+        guard let c = client, favorites != nil, !loadingPins, changingPin == nil else { return }
+        loadingPins = true
+        Task {
+            do {
+                let pins = try await c.musicPins()
+                guard client === c else { return }
+                musicPins = pins
+                pinsFailed = false
+            } catch {
+                guard client === c else { return }
+                pinsFailed = true
+            }
+            loadingPins = false
+            onTick?()
+        }
+    }
+
+    func setMusicPin(_ pin: MusicPin, on: Bool) {
+        guard let c = client, let pins = musicPins, !loadingPins, changingPin == nil,
+              pins.contains(where: { $0.id == pin.id }) != on else { return }
+        changingPin = pin.id
+        Task {
+            do {
+                let saved = try await c.setMusicPin(pin, on: on)
+                guard client === c else { return }
+                if let saved { musicPins?.append(saved) }
+                else { musicPins?.removeAll { $0.id == pin.id } }
+                pinsFailed = false
+            } catch {
+                guard client === c else { return }
+                statusLine = on ? "Не удалось закрепить. Попробуйте ещё раз." : "Не удалось открепить. Попробуйте ещё раз."
+            }
+            changingPin = nil
+            onTick?()
+        }
+    }
+
+    func openMusicPin(_ pin: MusicPin, play: Bool = false) {
+        guard let c = client else { return }
+        if play {
+            startList(TrackList(client: c, source: pin.source))
+            return
+        }
+        switch pin.source {
+        case .artist(let artist): openArtist(artist)
+        case .album(let album): openAlbum(album)
+        case .playlist:
+            if let list = activeList, !list.edited, MusicPin(list.source)?.id == pin.id {
+                destinations.append(.playlist(list))
+            } else {
+                destinations.append(.playlist(TrackList(client: c, source: pin.source)))
+            }
+        default: break
+        }
     }
 
     // MARK: Избранные исполнители и плейлисты
@@ -1436,6 +1602,7 @@ final class PlayerModel: ObservableObject {
                   current?.id == track.id else { return }
             artwork = img
             updateNowPlaying()
+            onTick?()
         }
     }
 
@@ -1729,6 +1896,106 @@ struct FavoriteButton: View {
     }
 }
 
+struct MusicPinButton: View {
+    @ObservedObject var model: PlayerModel
+    let source: TrackList.Source
+
+    var body: some View {
+        if let pin = MusicPin(source), let pins = model.musicPins {
+            let saved = pins.contains { $0.id == pin.id }
+            let action = saved ? "Открепить" : "Закрепить"
+            if model.changingPin == pin.id {
+                ProgressView().controlSize(.small).frame(width: 25, height: 25)
+            } else {
+                HoverIcon(symbol: saved ? "pin.fill" : "pin", size: 13,
+                          color: saved ? .pink : .white, disabled: model.changingPin != nil || model.loadingPins,
+                          help: "\(action) «\(pin.title)» в Яндекс Музыке") {
+                    model.setMusicPin(pin, on: !saved)
+                }
+                .accessibilityLabel("\(action) «\(pin.title)»")
+            }
+        }
+    }
+}
+
+struct MusicPinStrip: View {
+    @ObservedObject var model: PlayerModel
+    @AppStorage("musicPinsExpanded") private var expanded = true
+
+    var body: some View {
+        if let pins = model.musicPins, !pins.isEmpty {
+            Divider().opacity(0.55)
+            HStack(spacing: 10) {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Закреплено").font(.system(size: 11, weight: .semibold))
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundColor(.white.opacity(0.75))
+                    .frame(height: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu { Button("Обновить закрепления") { model.refreshMusicPins() } }
+                if expanded {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 9) {
+                            ForEach(pins) { pin in thumbnail(pin) }
+                        }
+                    }
+                    .frame(height: 36)
+                } else {
+                    Spacer()
+                    Text(String(pins.count)).font(.caption).foregroundColor(.secondary)
+                }
+                if model.pinsFailed { retry }
+            }
+            .padding(.horizontal, 14).padding(.vertical, expanded ? 7 : 3)
+            .onChange(of: expanded) { _ in DispatchQueue.main.async { model.onTick?() } }
+        } else if model.pinsFailed {
+            Divider().opacity(0.55)
+            HStack {
+                Text("Не удалось загрузить закрепления").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                retry
+            }
+            .padding(.horizontal, 14).padding(.vertical, 3)
+        }
+    }
+
+    private var retry: some View {
+        HoverIcon(symbol: "arrow.clockwise", size: 12, disabled: model.loadingPins,
+                  help: "Обновить закрепления") { model.refreshMusicPins() }
+    }
+
+    private func thumbnail(_ pin: MusicPin) -> some View {
+        let isArtist = pin.kind == "artist"
+        let icon = isArtist ? "person.fill" : (pin.kind == "album" ? "opticaldisc" : "music.note.list")
+        let shape = RoundedRectangle(cornerRadius: isArtist ? 17 : 6)
+        return Button { model.openMusicPin(pin) } label: {
+            AsyncImage(url: pin.imageURL) { image in
+                image.resizable().scaledToFill()
+            } placeholder: {
+                Color.white.opacity(0.09).overlay(Image(systemName: icon).foregroundStyle(waveGradient))
+            }
+            .frame(width: 34, height: 34)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.15), lineWidth: 0.75))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(pin.title)
+        .accessibilityLabel("Открыть «\(pin.title)»")
+        .contextMenu {
+            Button("Слушать «\(pin.title)»") { model.openMusicPin(pin, play: true) }
+            Button("Открепить") { model.setMusicPin(pin, on: false) }
+                .disabled(model.changingPin != nil || model.loadingPins)
+        }
+    }
+}
+
 struct LibraryView: View {
     enum Tab: String, CaseIterable {
         case favorites = "Любимые"
@@ -1804,6 +2071,7 @@ struct LibraryView: View {
                         } else if case .artist(let artist) = list.source {
                             FavoriteButton(model: model, item: .artist(artist))
                         }
+                        MusicPinButton(model: model, source: list.source)
                         HoverIcon(symbol: "chevron.up", size: 12, help: "Скрыть плейлист") { section = "" }
                     }
                     TrackRows(model: model, list: list, showingQueue: true).id(list.id)
@@ -1824,6 +2092,7 @@ struct LibraryView: View {
                                 if case .playlist(let playlist) = selected.source {
                                     FavoriteButton(model: model, item: .playlist(playlist))
                                 }
+                                MusicPinButton(model: model, source: selected.source)
                                 ListActions(model: model, list: selected)
                             }
                             songs(selected)
@@ -1890,6 +2159,7 @@ struct LibraryView: View {
                     if case .playlist(let playlist) = list.source {
                         FavoriteButton(model: model, item: .playlist(playlist))
                     }
+                    MusicPinButton(model: model, source: list.source)
                     ListActions(model: model, list: list)
                 }
                 songs(list)
@@ -2127,6 +2397,7 @@ struct ArtistDetail: View {
                 if opened == nil || opened === allSongs {
                     FavoriteButton(model: model, item: .artist(artist))
                 }
+                MusicPinButton(model: model, source: (opened ?? allSongs).source)
                 if let opened {
                     ListActions(model: model, list: opened)
                 } else {
@@ -2691,8 +2962,10 @@ struct PlayerView: View {
                 VStack(spacing: 0) {
                     if model.current == nil { idleBody } else { playerBody }
                     if let favorites = model.favorites {
+                        MusicPinStrip(model: model)
                         LibraryView(model: model, favorites: favorites, section: $section)
                             .id(ObjectIdentifier(favorites.client))
+                            .onAppear { model.refreshMusicPins() }
                     }
                 }
             } else {
@@ -2710,7 +2983,7 @@ struct PlayerView: View {
                     ) { model.openInBrowser() }
                 }
                 HoverIcon(
-                    symbol: isPinned ? "pin.slash.fill" : "pin.fill", size: 10,
+                    symbol: isPinned ? "pip.exit" : "pip.enter", size: 10,
                     help: isPinned ? "Вернуть в меню-бар" : "Открепить в плавающий виджет"
                 ) { onPinToggle() }
             }
@@ -3125,6 +3398,35 @@ func isNewerVersion(_ tag: String) -> Bool {
 
 // MARK: - App delegate
 
+private enum TrayStyle: String, CaseIterable {
+    case equalizer, artwork, timer, track
+
+    var title: String {
+        switch self {
+        case .equalizer: return "Мини-эквалайзер"
+        case .artwork: return "Обложка"
+        case .timer: return "Таймер"
+        case .track: return "Трек и таймер"
+        }
+    }
+}
+
+private func meterImage(_ frame: Int?) -> NSImage {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        NSColor.black.setFill()
+        for i in 0..<4 {
+            let phase = Double(frame ?? 0) * 2 * Double.pi / 30
+            let amplitude = sin(phase * [2.0, 3.0, 2.0, 4.0][i] + Double(i) * 2.3)
+            let height = frame == nil ? 3.0 : (8.5 + 4.5 * amplitude + 1.5 * sin(phase + Double(i))).rounded()
+            let rect = NSRect(x: 1 + 4.5 * CGFloat(i), y: (18 - height) / 2, width: 2.5, height: height)
+            NSBezierPath(roundedRect: rect, xRadius: 1.25, yRadius: 1.25).fill()
+        }
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusItem: NSStatusItem!
@@ -3165,36 +3467,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: title
 
-    var trayCompact: Bool {
-        get { UserDefaults.standard.object(forKey: "trayCompact") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "trayCompact") }
+    private var trayStyle = TrayStyle(rawValue: UserDefaults.standard.string(forKey: "trayStyle") ?? "")
+        ?? (UserDefaults.standard.object(forKey: "trayCompact") as? Bool == false ? .track : .equalizer)
+    private lazy var meterFrames = (0..<30).map { meterImage($0) }
+    private lazy var restingMeter = meterImage(nil)
+    private var meterFrame = 0
+    private var meterTimer: Timer?
+    private var coverSource: NSImage?
+    private var coverPaused = false
+    private var smallCover: NSImage?
+
+    // Меняем только картинку кнопки. Таймер плеера и пересчёт высоты окна остаются независимыми.
+    private func animateMeter(_ running: Bool) {
+        guard running else {
+            meterTimer?.invalidate()
+            meterTimer = nil
+            return
+        }
+        guard meterTimer == nil else { return }
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.meterTimer != nil else { return }
+                self.meterFrame = (self.meterFrame + 1) % self.meterFrames.count
+                self.statusItem.button?.image = self.meterFrames[self.meterFrame]
+            }
+        }
+        meterTimer?.tolerance = 0.015
+    }
+
+    private func trayCover(_ art: NSImage, paused: Bool) -> NSImage {
+        if coverSource === art, paused == coverPaused, let smallCover { return smallCover }
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).addClip()
+            let size = art.size
+            let side = min(size.width, size.height)
+            let crop = NSRect(x: (size.width - side) / 2, y: (size.height - side) / 2, width: side, height: side)
+            art.draw(in: rect, from: crop, operation: .sourceOver, fraction: 1)
+            if paused {
+                NSColor.black.withAlphaComponent(0.45).setFill()
+                rect.fill()
+                NSColor.white.setFill()
+                for x: CGFloat in [5.5, 10.5] {
+                    NSBezierPath(roundedRect: NSRect(x: x, y: 5, width: 2, height: 8), xRadius: 1, yRadius: 1).fill()
+                }
+            }
+            return true
+        }
+        coverSource = art
+        coverPaused = paused
+        smallCover = image
+        return image
     }
 
     func refreshTitle() {
         guard let btn = statusItem.button else { return }
-        let (text, symbol): (String, String) = {
-            if !model.hasToken { return ("", "music.note") }
+        let moving = trayStyle == .equalizer && model.playbackAdvancing
+        animateMeter(moving && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        if trayStyle != .artwork || model.artwork == nil {
+            coverSource = nil
+            smallCover = nil
+        }
+        func icon(_ name: String) -> NSImage? {
+            NSImage(systemSymbolName: name, accessibilityDescription: "Yandex Music")
+        }
+        let (text, image): (String, NSImage?) = {
+            if !model.hasToken { return ("", icon("music.note")) }
             switch model.phase {
             case .playing, .paused, .loading:
-                guard let t = model.current else { return ("", "music.note") }
-                let icon = model.isPlaying ? "play.fill" : "pause.fill"
+                guard let t = model.current else { return ("", icon("music.note")) }
+                if trayStyle == .equalizer {
+                    return ("", moving ? meterFrames[meterFrame] : restingMeter)
+                }
+                if trayStyle == .artwork {
+                    guard let art = model.artwork else { return ("", icon("music.note")) }
+                    return ("", trayCover(art, paused: !model.isPlaying))
+                }
+                let state = icon(model.isPlaying ? "play.fill" : "pause.fill")
                 let time = fmtTime(model.elapsed)
-                if trayCompact { return (" \(time)", icon) }
+                if trayStyle == .timer { return (" \(time)", state) }
                 var name = "\(t.title) — \(t.artist)"
                 if name.count > 24 { name = String(name.prefix(23)) + "…" }
-                return (" \(name)  \(time)", icon)
+                return (" \(name)  \(time)", state)
             case .error:
-                return ("", "exclamationmark.triangle")
+                return ("", icon("exclamationmark.triangle"))
             default:
-                return ("", "music.note")
+                return ("", icon("music.note"))
             }
         }()
-        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Yandex Music")
+        btn.image = image
         btn.imagePosition = text.isEmpty ? .imageOnly : .imageLeading
         btn.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         btn.title = text
-        btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)" }
+        btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)\n\(fmtTime(model.elapsed)) / \(fmtTime($0.durationSec))" }
             ?? (model.hasToken ? "MyWaveBar Yandex Music" : "MyWaveBar Yandex Music — нужен токен (клик)")
+        btn.setAccessibilityLabel(btn.toolTip)
 
         // окна подстраиваем под высоту контента (token-view ↔ плеер)
         if let p = panel, p.isVisible, let cv = p.contentView {
@@ -3225,6 +3591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if isPinned {
             // виджет уже на столе — просто поднимем его
+            model.refreshMusicPins()
             panel?.orderFrontRegardless()
             return
         }
@@ -3472,11 +3839,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(autoplay)
         menu.addItem(withTitle: isPinned ? "Прикрепить обратно в меню-бар" : "Открепить в плавающий виджет",
                      action: #selector(menuPin), keyEquivalent: "").target = self
-        let compactItem = NSMenuItem(title: "Показывать трек в меню-баре",
-                                     action: #selector(menuToggleCompact), keyEquivalent: "")
-        compactItem.target = self
-        compactItem.state = trayCompact ? .off : .on
-        menu.addItem(compactItem)
+        let styleItem = menu.addItem(withTitle: "Вид в строке меню", action: nil, keyEquivalent: "")
+        let styles = NSMenu(title: styleItem.title)
+        for style in TrayStyle.allCases {
+            let option = styles.addItem(withTitle: style.title, action: #selector(menuTrayStyle(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = style.rawValue
+            option.state = style == trayStyle ? .on : .off
+        }
+        styleItem.submenu = styles
         if Bundle.main.bundlePath.hasSuffix(".app") {
             let loginItem = NSMenuItem(title: "Запускать при входе",
                                        action: #selector(menuToggleLaunchAtLogin), keyEquivalent: "")
@@ -3534,8 +3905,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alertInfo("Не получилось переключить автозапуск: \(error.localizedDescription)")
         }
     }
-    @objc func menuToggleCompact() {
-        trayCompact.toggle()
+    @objc func menuTrayStyle(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String, let style = TrayStyle(rawValue: value) else { return }
+        trayStyle = style
+        UserDefaults.standard.set(value, forKey: "trayStyle")
         refreshTitle()
     }
     @objc func menuResetToken() {

@@ -23,6 +23,14 @@ Shuffle in a list header starts playback with a random track. Shuffle next to th
 
 Click the list name and chevron below the current song to show or hide the queue. The app remembers this preference.
 
+## Pinned music
+
+Artists, albums and playlists pinned in Yandex Music appear above the tabs in the player. The row refreshes when you open the player and stays hidden when empty.
+
+- Click the pin beside an artist, album or playlist title on its page. Click again to unpin. Changes are saved to Yandex Music independently of favorites.
+- Click a thumbnail to open its page while the current song continues. Right-click to start playback or choose **Открепить** to unpin it.
+- Scroll horizontally to see more. Click **Закреплено** to collapse or expand the row. The player remembers your choice.
+
 ## Track shortcuts
 
 Right-click the menu bar icon and choose **Открыть исполнителя** or **Открыть альбом** to open the current artist or album in the player while playback continues. For collaborations, choose an artist from the submenu.
@@ -51,11 +59,11 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 
 ## Controls
 
-- **Menu bar**: play state icon + elapsed time (compact by default; track title optional via right-click menu).
+- **Menu bar** — right-click the player icon and open **Вид в строке меню** to choose the mini equalizer, album cover, timer, or track and timer. The four animated bars indicate playback, stop on pause and respect Reduce Motion. They do not measure audio frequencies. Hover for the title and time.
 - **Left click** — dark popover: blurred cover-art background, artwork, seekable progress bar, prev / play / next, like ❤️ / dislike 👎 (dislike also skips), volume.
 - **Track radio** — the radio button starts a wave seeded by the current track («слушать похожее»); press it again to reset the filter and return to your regular My Wave.
 - **Full browser mode** — the ↗ button (and a menu item) opens the current track's page on music.yandex.ru in your default browser, pausing local playback so the two don't overlap.
-- **Pin button** — detaches the popover into a floating always-on-top desktop widget (position is remembered; closing it re-docks to the menu bar).
+- **Window icon** at the top right switches between the popover and a floating widget above other windows. The player remembers its position.
 - **Right click** — menu: restart wave, pin/unpin, tray display mode, launch at login, change token, quit.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
 - The player sends radio feedback only while playing a station.
