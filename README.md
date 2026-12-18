@@ -13,7 +13,7 @@ An unofficial Yandex Music player for the macOS menu bar. This fork of [MyWaveBa
 Click the menu bar icon and choose a tab below the playback controls. Click the selected tab again to collapse the list.
 
 - **Любимые** loads your liked tracks in library order, one batch at a time.
-- **Исполнители** lists your favorite artists. Click ▶ in the artist page header to play all songs or use the shuffle button beside it. Choose **Все треки** to browse songs. Albums appear newest first.
+- **Исполнители** lists your favorite artists. Click ▶ in the artist page header to play all songs. Choose **Все треки** to browse songs. Albums appear newest first.
 - **Плейлисты** shows your pins above your own and saved playlists in one scrolling list.
 - **Поиск** finds artists, albums, playlists and tracks in one search. Scroll the rows horizontally. Use the back arrow to return to the same search.
 
@@ -23,7 +23,7 @@ Click the heart next to an artist or playlist in search, in your library or on i
 
 **Shuffle** is the second button from the left in the player. Pink means on and translucent means off. Click again to restore normal order without restarting the current song. The setting persists across lists and app launches.
 
-With shuffle on, press ▶ to start a list at random or pick a specific track to hear it first. Subsequent tracks play in random order. On radio, the player picks from the recommendations received from Yandex. Play Next takes priority. The shuffle button in a list header can enable shuffle and start that list in one click.
+The ▶ button in every list follows the player's shuffle setting. With shuffle on, press ▶ to start a list at random or pick a specific track to hear it first. Subsequent tracks play in random order. On radio, the player picks from the recommendations received from Yandex. Play Next takes priority.
 
 Click the list icon with a chevron in the lower right corner of the artwork to show or hide the queue. Hover to see the list name. The app remembers whether the queue was open.
 
@@ -34,7 +34,7 @@ To resize the player, open any list and drag the handle along the bottom edge. T
 Pins appear on the main **Плейлисты** page in Yandex Music order. Each row shows artwork, a name and a label identifying the artist, album or playlist.
 
 - Click the pin beside an artist, album or playlist title on its page. Click again to unpin. Changes are saved to Yandex Music independently of favorites.
-- Click ▶ on a pinned row to play it, or click the paperclip to unpin it.
+- Click ▶ on a pinned row to play it, or click the pink pin to unpin it.
 - Pins refresh when you open the player. To refresh manually, right-click a pinned row and choose **Обновить закрепления**.
 
 ## Track shortcuts

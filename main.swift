@@ -17,7 +17,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.17.0"
+let APP_VERSION = "0.17.1"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -1504,7 +1504,7 @@ final class PlayerModel: ObservableObject {
 
     // MARK: wave / queue
 
-    func startList(_ list: TrackList, shuffled: Bool = false) {
+    func startList(_ list: TrackList) {
         guard client === list.client, startingList !== list else { return }
         startingList = list
         Task {
@@ -1515,7 +1515,6 @@ final class PlayerModel: ObservableObject {
                 statusLine = list.failure ?? "Нет доступных треков"
                 return
             }
-            if shuffled { shuffleEnabled = true }
             let first = shuffleEnabled ? (list.tracks.indices.randomElement() ?? 0) : 0
             playList(list, from: first, restartOrder: true)
         }
@@ -2190,7 +2189,6 @@ struct FavoriteButton: View {
 struct MusicPinButton: View {
     @ObservedObject var model: PlayerModel
     let source: TrackList.Source
-    var pinnedSymbol = "pin.fill"
 
     var body: some View {
         if let pin = MusicPin(source), let pins = model.musicPins {
@@ -2199,7 +2197,7 @@ struct MusicPinButton: View {
             if model.changingPin == pin.id {
                 ProgressView().controlSize(.small).frame(width: 25, height: 25)
             } else {
-                HoverIcon(symbol: saved ? pinnedSymbol : "pin", size: 13,
+                HoverIcon(symbol: saved ? "pin.fill" : "pin", size: 13,
                           color: saved ? .pink : .white, disabled: model.changingPin != nil || model.loadingPins,
                           help: "\(action) «\(pin.title)» в Яндекс Музыке") {
                     model.setMusicPin(pin, on: !saved)
@@ -2269,7 +2267,7 @@ private struct PlaylistLibraryRow: View {
             .buttonStyle(LibraryRowStyle())
             .help("Открыть «\(title)»")
             if pinKind != nil {
-                MusicPinButton(model: model, source: source, pinnedSymbol: "paperclip")
+                MusicPinButton(model: model, source: source)
             } else if case .playlist(let playlist) = source {
                 FavoriteButton(model: model, item: .playlist(playlist))
             }
@@ -2709,21 +2707,15 @@ struct PlaylistPicker: View {
 
 struct ShuffleButton: View {
     @ObservedObject var model: PlayerModel
-    var size: CGFloat = 15
-    var startShuffled: (() -> Void)? = nil
 
     var body: some View {
         let on = model.shuffleEnabled
-        let enable = startShuffled == nil ? "Включить перемешивание" : "Слушать вперемешку"
         HoverIcon(
-            symbol: "shuffle", size: size,
+            symbol: "shuffle", size: 15,
             color: on ? Color(red: 1, green: 0.4, blue: 0.67) : .white,
             idleOpacity: on ? 1 : 0.5,
-            help: on ? "Выключить перемешивание" : enable
-        ) {
-            if !on, let startShuffled { startShuffled() }
-            else { model.toggleShuffle() }
-        }
+            help: on ? "Выключить перемешивание" : "Включить перемешивание"
+        ) { model.toggleShuffle() }
         .accessibilityLabel("Перемешивание")
         .accessibilityValue(on ? "Включено" : "Выключено")
     }
@@ -2734,16 +2726,11 @@ struct ListActions: View {
     let list: TrackList
 
     var body: some View {
-        HStack(spacing: 4) {
-            if model.startingList === list {
-                ProgressView().controlSize(.small)
-            } else {
-                HoverIcon(symbol: "play.fill", size: 12, help: model.shuffleEnabled ? "Слушать вперемешку" : "Слушать с начала") {
-                    model.startList(list)
-                }
-                ShuffleButton(model: model, size: 13) {
-                    model.startList(list, shuffled: true)
-                }
+        if model.startingList === list {
+            ProgressView().controlSize(.small).frame(width: 24, height: 24)
+        } else {
+            HoverIcon(symbol: "play.fill", size: 12, help: model.shuffleEnabled ? "Слушать вперемешку" : "Слушать с начала") {
+                model.startList(list)
             }
         }
     }
