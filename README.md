@@ -13,9 +13,11 @@ An unofficial Yandex Music player for the macOS menu bar. This fork of [MyWaveBa
 Click the menu bar icon and choose a tab below the playback controls. Click the selected tab again to collapse the list.
 
 - **Любимые** loads your liked tracks in library order, one batch at a time.
-- **Исполнители** lists your favorite artists. Choose **Слушать все песни** to play all songs or **Все треки** to browse. Albums appear newest first. Click ▶ to play an album or click its cover to browse the track list.
-- **Плейлисты** opens your own and saved playlists. Select a playlist, then click any track to start playing.
-- **Поиск** finds artists, albums, playlists and tracks in one search. Scroll the rows horizontally. Click an album or playlist to browse its tracks or use the back arrow to return to the same search.
+- **Исполнители** lists your favorite artists. Click ▶ in the artist page header to play all songs or use the shuffle button beside it. Choose **Все треки** to browse songs. Albums appear newest first.
+- **Плейлисты** shows your pins above your own and saved playlists in one scrolling list.
+- **Поиск** finds artists, albums, playlists and tracks in one search. Scroll the rows horizontally. Use the back arrow to return to the same search.
+
+In the library and search results, click ▶ beside an artist, album or playlist to start playback and keep browsing the list. Click the artwork or name to open its page without changing the current track.
 
 Click the heart next to an artist or playlist in search, in your library or on its page to save it to your Yandex Music favorites. Click again to remove the favorite. Your own playlists stay in **Плейлисты**. Removing a favorite keeps all tracks and your current queue intact.
 
@@ -29,11 +31,11 @@ To resize the player, open any list and drag the handle along the bottom edge. T
 
 ## Pinned music
 
-Artists, albums and playlists pinned in Yandex Music appear only at the top of the main **Плейлисты** page, above your playlists. Thumbnails follow your Yandex Music order from left to right and wrap onto new rows. The grid stays hidden when empty.
+Pins appear on the main **Плейлисты** page in Yandex Music order. Each row shows artwork, a name and a label identifying the artist, album or playlist.
 
 - Click the pin beside an artist, album or playlist title on its page. Click again to unpin. Changes are saved to Yandex Music independently of favorites.
-- Hover over a thumbnail to enlarge it and see the name. Click to open its page while the current song continues. Right-click to start playback or choose **Открепить** to unpin it.
-- Pins refresh when you open the player. To refresh manually, right-click a thumbnail and choose **Обновить закрепления**.
+- Click ▶ on a pinned row to play it, or click the paperclip to unpin it.
+- Pins refresh when you open the player. To refresh manually, right-click a pinned row and choose **Обновить закрепления**.
 
 ## Track shortcuts
 

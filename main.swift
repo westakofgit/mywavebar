@@ -17,7 +17,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.16.0"
+let APP_VERSION = "0.17.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -204,12 +204,21 @@ struct LikesResult: Decodable {
 
 struct YMPlaylist: Codable, Identifiable, Hashable {
     struct Owner: Codable, Hashable { let uid: FlexID?; let name: String?; let login: String? }
+    struct Cover: Codable, Hashable { let uri: String?; let itemsUri: [String]? }
     let owner: Owner?
     let uid: FlexID?
     let kind: FlexID?
     let playlistUuid: String?
     let title: String?
     let trackCount: Int?
+    var cover: Cover? = nil
+    var coverUri: String? = nil
+
+    var coverURL: URL? {
+        guard let raw = [cover?.uri, coverUri, cover?.itemsUri?.first].compactMap({ $0 }).first(where: { !$0.isEmpty }) else { return nil }
+        let path = raw.replacingOccurrences(of: "%%", with: "100x100")
+        return URL(string: path.hasPrefix("https://") ? path : "https://" + path)
+    }
 
     var ownerID: String? { owner?.uid?.value ?? uid?.value }
     var favoriteID: String? {
@@ -250,7 +259,7 @@ struct MusicPin: Identifiable {
     let title: String
     let imageURL: URL?
 
-    init?(_ source: TrackList.Source, playlistImage: URL? = nil) {
+    init?(_ source: TrackList.Source) {
         self.source = source
         switch source {
         case .artist(let artist):
@@ -274,7 +283,7 @@ struct MusicPin: Identifiable {
             id = "playlist:\(uid):\(number)"
             parameters = ["uid": uid, "kind": number]
             title = playlist.name
-            imageURL = playlistImage
+            imageURL = playlist.coverURL
         default: return nil
         }
     }
@@ -283,11 +292,10 @@ struct MusicPin: Identifiable {
 private struct PinsResult: Decodable { let pins: [PinEntry] }
 
 private struct PinEntry: Decodable {
-    struct Cover: Decodable { let uri: String?; let itemsUri: [String]? }
     struct Fields: Decodable {
         let id, uid, kind: FlexID?
         let name, title, playlistUuid, coverUri: String?
-        let cover: Cover?
+        let cover: YMPlaylist.Cover?
     }
     enum CodingKeys: String, CodingKey { case type, data }
     let pin: MusicPin?
@@ -309,12 +317,9 @@ private struct PinEntry: Decodable {
                                           releaseDate: nil, year: nil, trackCount: nil)))
         case "playlist_item", "playlist":
             let playlist = YMPlaylist(owner: nil, uid: data.uid, kind: data.kind,
-                                      playlistUuid: data.playlistUuid, title: data.title, trackCount: nil)
-            let image = uri.flatMap { raw -> URL? in
-                let path = raw.replacingOccurrences(of: "%%", with: "100x100")
-                return URL(string: path.hasPrefix("https://") ? path : "https://" + path)
-            }
-            pin = MusicPin(.playlist(playlist), playlistImage: image)
+                                      playlistUuid: data.playlistUuid, title: data.title, trackCount: nil,
+                                      cover: data.cover, coverUri: data.coverUri)
+            pin = MusicPin(.playlist(playlist))
         default: pin = nil
         }
     }
@@ -806,6 +811,21 @@ final class TrackList: ObservableObject, Identifiable {
         case .search(let query): return "Поиск · \(query)"
         case .queue: return "Очередь"
         }
+    }
+
+    func matches(_ other: Source) -> Bool {
+        switch (source, other) {
+        case let (.artist(a), .artist(b)): return a.id == b.id
+        case let (.album(a), .album(b)): return a.id == b.id
+        case let (.playlist(a), .playlist(b)):
+            return a.id == b.id || (a.favoriteID != nil && a.favoriteID == b.favoriteID)
+        default: return false
+        }
+    }
+
+    // После добавления песни очередь остаётся прежней, а страницу загружаем заново.
+    func playlistDidChange(_ playlist: YMPlaylist) {
+        if matches(.playlist(playlist)) { edited = true }
     }
 
     func loadMore() async {
@@ -1334,21 +1354,24 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    func openMusicPin(_ pin: MusicPin, play: Bool = false) {
+    // Быстрый запуск и открытие страницы используют один список с текущим треком.
+    func collectionList(_ source: TrackList.Source, client c: YMClient) -> TrackList {
+        if let list = startingList, list.client === c, !list.edited, list.matches(source) { return list }
+        if let list = activeList, list.client === c, !list.edited, list.matches(source) { return list }
+        return TrackList(client: c, source: source)
+    }
+
+    func playCollection(_ source: TrackList.Source) {
         guard let c = client else { return }
-        if play {
-            startList(TrackList(client: c, source: pin.source))
-            return
-        }
+        startList(collectionList(source, client: c))
+    }
+
+    func openMusicPin(_ pin: MusicPin) {
+        guard let c = client else { return }
         switch pin.source {
         case .artist(let artist): openArtist(artist)
         case .album(let album): openAlbum(album)
-        case .playlist:
-            if let list = activeList, !list.edited, MusicPin(list.source)?.id == pin.id {
-                destinations.append(.playlist(list))
-            } else {
-                destinations.append(.playlist(TrackList(client: c, source: pin.source)))
-            }
+        case .playlist: destinations.append(.playlist(collectionList(pin.source, client: c)))
         default: break
         }
     }
@@ -1421,17 +1444,13 @@ final class PlayerModel: ObservableObject {
 
     func openArtist(_ artist: YMArtist) {
         guard let c = client else { return }
-        let list = TrackList(client: c, source: .artist(artist))
+        let list = collectionList(.artist(artist), client: c)
         destinations.append(.artist(artist, list))
     }
 
     func openAlbum(_ album: YMAlbum) {
         guard let c = client else { return }
-        if let list = activeList, !list.edited, case .album(let playing) = list.source, playing.id == album.id {
-            destinations.append(.album(list))
-        } else {
-            destinations.append(.album(TrackList(client: c, source: .album(album))))
-        }
+        destinations.append(.album(collectionList(.album(album), client: c)))
     }
 
     func addTrack(_ track: Track, to playlist: YMPlaylist) {
@@ -1442,7 +1461,11 @@ final class PlayerModel: ObservableObject {
                 let added = try await c.add(track, to: playlist)
                 guard client === c else { return }
                 statusLine = added ? "Добавлено в «\(playlist.name)»" : "Трек уже в «\(playlist.name)»"
-                if added { playlistRevision += 1 }
+                if added {
+                    activeList?.playlistDidChange(playlist)
+                    startingList?.playlistDidChange(playlist)
+                    playlistRevision += 1
+                }
                 if case .addToPlaylist(let pending) = destinations.last, pending.id == track.id {
                     destinations.removeLast()
                 }
@@ -2167,6 +2190,7 @@ struct FavoriteButton: View {
 struct MusicPinButton: View {
     @ObservedObject var model: PlayerModel
     let source: TrackList.Source
+    var pinnedSymbol = "pin.fill"
 
     var body: some View {
         if let pin = MusicPin(source), let pins = model.musicPins {
@@ -2175,7 +2199,7 @@ struct MusicPinButton: View {
             if model.changingPin == pin.id {
                 ProgressView().controlSize(.small).frame(width: 25, height: 25)
             } else {
-                HoverIcon(symbol: saved ? "pin.fill" : "pin", size: 13,
+                HoverIcon(symbol: saved ? pinnedSymbol : "pin", size: 13,
                           color: saved ? .pink : .white, disabled: model.changingPin != nil || model.loadingPins,
                           help: "\(action) «\(pin.title)» в Яндекс Музыке") {
                     model.setMusicPin(pin, on: !saved)
@@ -2186,91 +2210,70 @@ struct MusicPinButton: View {
     }
 }
 
-private struct HoveredPinBounds: PreferenceKey {
-    static let defaultValue: Anchor<CGRect>? = nil
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = nextValue() ?? value
+private struct CollectionPlayButton: View {
+    @ObservedObject var model: PlayerModel
+    let source: TrackList.Source
+    let title: String
+
+    var body: some View {
+        if model.startingList?.matches(source) == true {
+            ProgressView().controlSize(.small).frame(width: 24, height: 24)
+        } else {
+            let label = "Слушать «\(title)»"
+            HoverIcon(symbol: "play.fill", size: 12, help: label) { model.playCollection(source) }
+                .accessibilityLabel(label)
+        }
     }
 }
 
-struct MusicPinStrip: View {
+private struct PlaylistLibraryRow: View {
     @ObservedObject var model: PlayerModel
-    @State private var hoveredPin: String?
-    private let columns = [GridItem(.adaptive(minimum: 34, maximum: 34), spacing: 9)]
+    let source: TrackList.Source
+    let title: String
+    let imageURL: URL?
+    var pinKind: String? = nil
+    let open: () -> Void
+
+    private var icon: String {
+        switch pinKind {
+        case "artist": return "person.fill"
+        case "album": return "opticaldisc"
+        default: return "music.note.list"
+        }
+    }
 
     var body: some View {
-        if let pins = model.musicPins, !pins.isEmpty {
-            Divider().opacity(0.18)
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 7) {
-                ForEach(pins) { pin in thumbnail(pin) }
-                if model.pinsFailed { retry }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .overlayPreferenceValue(HoveredPinBounds.self) { anchor in
-                if let anchor, let pin = pins.first(where: { $0.id == hoveredPin }) {
-                    GeometryReader { geo in
-                        let tile = geo[anchor]
-                        let width = min(180, geo.size.width)
-                        let x = min(geo.size.width - width / 2, max(width / 2, tile.midX))
-                        Text(pin.title)
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1).foregroundColor(.white)
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.black.opacity(0.9), in: Capsule())
-                            .frame(width: width, alignment: tile.midX < x ? .leading : (tile.midX > x ? .trailing : .center))
-                            .position(x: x, y: tile.minY - 15)
+        HStack(spacing: 3) {
+            Button(action: open) {
+                HStack(spacing: 9) {
+                    AsyncImage(url: imageURL) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.white.opacity(0.08).overlay(Image(systemName: icon).foregroundStyle(waveGradient))
                     }
-                    .allowsHitTesting(false)
+                    .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).lineLimit(1)
+                        if let pinKind {
+                            Text(pinKind == "artist" ? "Исполнитель" : (pinKind == "album" ? "Альбом" : "Плейлист"))
+                                .font(.system(size: 10)).foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if case .playlist(let playlist) = source, let count = playlist.trackCount {
+                        Text(String(count)).foregroundColor(.secondary).monospacedDigit()
+                    }
                 }
+                .font(.system(size: 12, weight: .medium))
             }
-            .padding(.horizontal, 16).padding(.vertical, 8)
-        } else if model.pinsFailed {
-            Divider().opacity(0.18)
-            HStack {
-                Text("Не удалось загрузить закрепления").font(.caption).foregroundColor(.secondary)
-                Spacer()
-                retry
+            .buttonStyle(LibraryRowStyle())
+            .help("Открыть «\(title)»")
+            if pinKind != nil {
+                MusicPinButton(model: model, source: source, pinnedSymbol: "paperclip")
+            } else if case .playlist(let playlist) = source {
+                FavoriteButton(model: model, item: .playlist(playlist))
             }
-            .padding(.horizontal, 16).padding(.vertical, 3)
-        }
-    }
-
-    private var retry: some View {
-        HoverIcon(symbol: "arrow.clockwise", size: 12, disabled: model.loadingPins,
-                  help: "Обновить закрепления") { model.refreshMusicPins() }
-    }
-
-    private func thumbnail(_ pin: MusicPin) -> some View {
-        let isArtist = pin.kind == "artist"
-        let icon = isArtist ? "person.fill" : (pin.kind == "album" ? "opticaldisc" : "music.note.list")
-        let shape = RoundedRectangle(cornerRadius: isArtist ? 17 : 6)
-        return Button { model.openMusicPin(pin) } label: {
-            AsyncImage(url: pin.imageURL) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                Color.white.opacity(0.09).overlay(Image(systemName: icon).foregroundStyle(waveGradient))
-            }
-            .frame(width: 34, height: 34)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(.white.opacity(hoveredPin == pin.id ? 0.5 : 0.15), lineWidth: 0.75))
-            .scaleEffect(hoveredPin == pin.id ? 1.1 : 1)
-            .animation(.easeOut(duration: 0.16), value: hoveredPin == pin.id)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .anchorPreference(key: HoveredPinBounds.self, value: .bounds) { hoveredPin == pin.id ? $0 : nil }
-        .onHover { inside in
-            if inside { hoveredPin = pin.id }
-            else if hoveredPin == pin.id { hoveredPin = nil }
-        }
-        .accessibilityLabel("Открыть «\(pin.title)»")
-        .contextMenu {
-            Button("Слушать «\(pin.title)»") { model.openMusicPin(pin, play: true) }
-            Button("Открепить") { model.setMusicPin(pin, on: false) }
-                .disabled(model.changingPin != nil || model.loadingPins)
-            Divider()
-            Button("Обновить закрепления") { model.refreshMusicPins() }
-                .disabled(model.changingPin != nil || model.loadingPins)
+            CollectionPlayButton(model: model, source: source, title: title)
         }
     }
 }
@@ -2407,9 +2410,6 @@ struct LibraryView: View {
                 }
             }
             .padding(8)
-            if tab == .playlists, selected == nil, model.destinations.isEmpty {
-                MusicPinStrip(model: model)
-            }
             if let destination = model.destinations.last {
                 quickPage(destination)
                     .frame(height: model.libraryHeight, alignment: .top)
@@ -2448,9 +2448,8 @@ struct LibraryView: View {
                             }
                             songs(selected)
                         } else {
-                            heading("Мои плейлисты")
-                                .onAppear { model.loadFavorites(.playlist, refresh: true) }
                             playlistRows
+                                .onAppear { model.loadFavorites(.playlist, refresh: true) }
                         }
                     case .favorites:
                         HStack(spacing: 4) {
@@ -2543,11 +2542,7 @@ struct LibraryView: View {
     }
 
     private func openArtist(_ artist: YMArtist) {
-        if let current = model.activeList, !current.edited, case .artist(let playing) = current.source, playing.id == artist.id {
-            artistTracks = current
-        } else {
-            artistTracks = TrackList(client: favorites.client, source: .artist(artist))
-        }
+        artistTracks = model.collectionList(.artist(artist), client: favorites.client)
     }
 
     private func heading(_ title: String) -> some View {
@@ -2578,55 +2573,54 @@ struct LibraryView: View {
     }
 
     private var playlistRows: some View {
-        Group {
-            if let own = playlists {
-                let playlists = combinedPlaylists(own)
-                if model.savedPlaylists == nil {
-                    FavoritesLoader(model: model, kind: .playlist)
+        ScrollView {
+            VStack(spacing: 2) {
+                ForEach(model.musicPins ?? []) { pin in
+                    PlaylistLibraryRow(model: model, source: pin.source, title: pin.title,
+                                       imageURL: pin.imageURL, pinKind: pin.kind) {
+                        model.openMusicPin(pin)
+                    }
+                    .contextMenu {
+                        Button("Слушать «\(pin.title)»") { model.playCollection(pin.source) }
+                        Button("Открепить") { model.setMusicPin(pin, on: false) }
+                            .disabled(model.changingPin != nil || model.loadingPins)
+                        Divider()
+                        Button("Обновить закрепления") { model.refreshMusicPins() }
+                            .disabled(model.changingPin != nil || model.loadingPins)
+                    }
                 }
-                if playlists.isEmpty && model.savedPlaylists != nil {
-                    message("Плейлистов пока нет")
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(playlists) { playlist in
-                                HStack(spacing: 3) {
-                                    Button {
-                                        selected = TrackList(client: favorites.client, source: .playlist(playlist))
-                                    } label: {
-                                        HStack(spacing: 9) {
-                                            Image(systemName: "music.note.list")
-                                                .foregroundStyle(waveGradient)
-                                                .frame(width: 28, height: 28)
-                                                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                                            Text(playlist.name).lineLimit(1)
-                                            Spacer(minLength: 4)
-                                            if let count = playlist.trackCount {
-                                                Text(String(count)).foregroundColor(.secondary).monospacedDigit()
-                                            }
-                                        }
-                                        .font(.system(size: 12, weight: .medium))
-                                    }
-                                    .buttonStyle(LibraryRowStyle())
-                                    .help(playlist.name)
-                                    FavoriteButton(model: model, item: .playlist(playlist))
-                                }
+                if model.pinsFailed {
+                    Button("Не удалось загрузить закрепления. Повторить") { model.refreshMusicPins() }
+                        .font(.caption).disabled(model.changingPin != nil || model.loadingPins)
+                }
+                heading("Мои плейлисты").padding(.top, model.musicPins?.isEmpty == false ? 6 : 0)
+                if let own = playlists {
+                    let items = combinedPlaylists(own)
+                    if model.savedPlaylists == nil {
+                        FavoritesLoader(model: model, kind: .playlist)
+                    }
+                    if items.isEmpty && model.savedPlaylists != nil {
+                        message("Плейлистов пока нет")
+                    }
+                    LazyVStack(spacing: 2) {
+                        ForEach(items) { playlist in
+                            PlaylistLibraryRow(model: model, source: .playlist(playlist), title: playlist.name,
+                                               imageURL: playlist.coverURL) {
+                                selected = model.collectionList(.playlist(playlist), client: favorites.client)
                             }
                         }
                     }
-                }
-            } else if let playlistError {
-                VStack {
+                } else if let playlistError {
                     message(playlistError)
                     Button("Повторить") { self.playlistError = nil }
-                }
-            } else {
-                spinner.task {
-                    do {
-                        let items = try await favorites.client.ownPlaylists()
-                        if !Task.isCancelled { playlists = items }
-                    } catch {
-                        if !Task.isCancelled { playlistError = error.localizedDescription }
+                } else {
+                    spinner.padding(8).task {
+                        do {
+                            let items = try await favorites.client.ownPlaylists()
+                            if !Task.isCancelled { playlists = items }
+                        } catch {
+                            if !Task.isCancelled { playlistError = error.localizedDescription }
+                        }
                     }
                 }
             }
@@ -2779,41 +2773,20 @@ struct ArtistDetail: View {
                     FavoriteButton(model: model, item: .artist(artist))
                 }
                 MusicPinButton(model: model, source: (opened ?? allSongs).source)
-                if let opened {
-                    ListActions(model: model, list: opened)
-                } else {
-                    Button("Все треки") { opened = allSongs }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.white.opacity(0.8))
-                        .padding(.trailing, 5)
-                }
+                ListActions(model: model, list: opened ?? allSongs)
             }
             if let opened {
                 TrackRows(model: model, list: opened).id(opened.id)
             } else {
                 HStack(spacing: 7) {
-                    Button {
-                        opened = allSongs
-                        model.startList(allSongs)
-                    } label: {
-                        Label("Слушать все песни", systemImage: "play.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(maxWidth: .infinity, minHeight: 31)
-                            .background(waveGradient, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    ShuffleButton(model: model) {
-                        opened = allSongs
-                        model.startList(allSongs, shuffled: true)
-                    }
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.white.opacity(0.1), in: Capsule())
-                }
-                HStack {
                     Text("Альбомы").font(.system(size: 12, weight: .semibold))
-                    Spacer()
                     Text("Сначала новые").font(.system(size: 10)).foregroundColor(.secondary)
+                    Spacer()
+                    Button("Все треки") { opened = allSongs }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                        .help("Открыть все треки исполнителя")
                 }
                 .padding(.horizontal, 5).padding(.top, 3)
                 albumRows
@@ -2826,7 +2799,7 @@ struct ArtistDetail: View {
             LazyVStack(spacing: 2) {
                 ForEach(albums) { album in
                     HStack(spacing: 3) {
-                        Button { open(album, play: false) } label: {
+                        Button { opened = model.collectionList(.album(album), client: allSongs.client) } label: {
                             HStack(spacing: 9) {
                                 AsyncImage(url: album.coverURL) { image in
                                     image.resizable().scaledToFill()
@@ -2853,9 +2826,7 @@ struct ArtistDetail: View {
                         }
                         .buttonStyle(LibraryRowStyle())
                         .help("Открыть альбом «\(album.name)»")
-                        HoverIcon(symbol: "play.fill", size: 12, help: "Слушать альбом «\(album.name)»") {
-                            open(album, play: true)
-                        }
+                        CollectionPlayButton(model: model, source: .album(album), title: album.name)
                     }
                 }
                 if let failure {
@@ -2869,17 +2840,6 @@ struct ArtistDetail: View {
                 }
             }
         }
-    }
-
-    private func open(_ album: YMAlbum, play: Bool) {
-        let list: TrackList
-        if let current = model.activeList, !current.edited, case .album(let playing) = current.source, playing.id == album.id {
-            list = current
-        } else {
-            list = TrackList(client: allSongs.client, source: .album(album))
-        }
-        opened = list
-        if play { model.startList(list) }
     }
 
     private func loadAlbums() async {
@@ -2937,7 +2897,7 @@ struct ArtistPicker: View {
                     LazyHStack(spacing: 5) {
                         ForEach(artists) { artist in
                             row(artist)
-                                .frame(width: 164)
+                                .frame(width: 192)
                                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
                         }
                         nextPage
@@ -2963,8 +2923,9 @@ struct ArtistPicker: View {
                 }
             }
             .buttonStyle(LibraryRowStyle())
-            .help("Треки · \(artist.name)")
+            .help("Открыть исполнителя «\(artist.name)»")
             FavoriteButton(model: model, item: .artist(artist))
+            CollectionPlayButton(model: model, source: .artist(artist), title: artist.name)
         }
     }
 
@@ -2992,6 +2953,7 @@ struct ArtistPicker: View {
 }
 
 struct AlbumPicker: View {
+    @ObservedObject var model: PlayerModel
     let client: YMClient
     let query: String
     let select: (YMAlbum) -> Void
@@ -3007,9 +2969,12 @@ struct AlbumPicker: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 5) {
                         ForEach(albums) { album in
-                            row(album)
-                                .frame(width: 150)
-                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                            HStack(spacing: 2) {
+                                row(album)
+                                CollectionPlayButton(model: model, source: .album(album), title: album.name)
+                            }
+                            .frame(width: 192)
+                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
                         }
                         if let failure {
                             Button("Загрузить альбомы ещё раз") { self.failure = nil }
@@ -3080,7 +3045,7 @@ struct PlaylistSearch: View {
                     LazyHStack(spacing: 5) {
                         ForEach(playlists) { playlist in
                             row(playlist)
-                                .frame(width: 164)
+                                .frame(width: 192)
                                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
                         }
                         if let failure {
@@ -3101,7 +3066,7 @@ struct PlaylistSearch: View {
         let owner = playlist.owner?.name ?? playlist.owner?.login
         return HStack(spacing: 2) {
             Button {
-                let list = TrackList(client: client, source: .playlist(playlist))
+                let list = model.collectionList(.playlist(playlist), client: client)
                 model.destinations.append(.playlist(list))
             } label: {
                 HStack(spacing: 6) {
@@ -3117,6 +3082,7 @@ struct PlaylistSearch: View {
             .buttonStyle(LibraryRowStyle())
             .help([playlist.name, owner].compactMap { $0 }.joined(separator: "\n"))
             FavoriteButton(model: model, item: .playlist(playlist))
+            CollectionPlayButton(model: model, source: .playlist(playlist), title: playlist.name)
         }
     }
 
@@ -3229,7 +3195,7 @@ struct TrackRows: View {
                     if let openSearchArtist, case .search(let query) = list.source {
                         VStack(alignment: .leading, spacing: 3) {
                             ArtistPicker(model: model, client: list.client, query: query, select: openSearchArtist)
-                            AlbumPicker(client: list.client, query: query, select: model.openAlbum)
+                            AlbumPicker(model: model, client: list.client, query: query, select: model.openAlbum)
                             PlaylistSearch(model: model, client: list.client, query: query)
                             searchHeading("Треки")
                         }
