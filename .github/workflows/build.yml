@@ -14,5 +14,5 @@ jobs:
         run: ./build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: MyWaveBar-Yandex-Music.app
-          path: MyWaveBar Yandex Music.app
+          name: YaMusicBar.app
+          path: YaMusicBar.app

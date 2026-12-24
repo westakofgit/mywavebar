@@ -1,11 +1,11 @@
 #!/bin/bash
-# Отдельный бандл форка MyWaveBar Yandex Music для установки рядом с MyWaveBar.
+# Отдельный бандл YaMusicBar для установки рядом с оригинальным MyWaveBar.
 # Ad-hoc подпись — достаточно для локального запуска на Apple Silicon.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 BIN="mywavebar"
-APP="MyWaveBar Yandex Music.app"
+APP="YaMusicBar.app"
 
 if [ ! -x "$BIN" ]; then
   echo "missing built binary '$BIN' — run ./build.sh first" >&2
@@ -25,8 +25,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key>            <string>MyWaveBar Yandex Music</string>
-  <key>CFBundleDisplayName</key>     <string>MyWaveBar Yandex Music</string>
+  <key>CFBundleName</key>            <string>YaMusicBar</string>
+  <key>CFBundleDisplayName</key>     <string>YaMusicBar</string>
   <key>CFBundleIdentifier</key>      <string>io.github.westakofgit.mywavebar</string>
   <key>CFBundleVersion</key>         <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key> <string>${VERSION}</string>

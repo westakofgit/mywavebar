@@ -1,10 +1,10 @@
-<p align="center"><img src="assets/icon-1024.png" width="128" alt="MyWaveBar icon"></p>
+<p align="center"><img src="assets/icon-1024.png" width="128" alt="YaMusicBar icon"></p>
 
-# MyWaveBar Yandex Music
+# YaMusicBar
 
-[Download for macOS · Apple Silicon and Intel](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Yandex-Music.app.zip) · [Releases](https://github.com/westakofgit/mywavebar/releases)
+[Download for macOS · Apple Silicon and Intel](https://github.com/westakofgit/mywavebar/releases/latest/download/YaMusicBar.app.zip) · [Releases](https://github.com/westakofgit/mywavebar/releases)
 
-An unofficial Yandex Music player for the macOS menu bar. This fork of [MyWaveBar by meduzkin](https://github.com/meduzkin/mywavebar) was called MyWaveBar Library before version 0.7.0. You can install it alongside the original.
+An unofficial Yandex Music player for the macOS menu bar, called MyWaveBar Yandex Music before version 0.18.0. You can install this fork of [MyWaveBar by meduzkin](https://github.com/meduzkin/mywavebar) alongside the original.
 
 🇷🇺 [Русская версия](README.ru.md)
 
@@ -70,6 +70,7 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 - Right-click the player icon to toggle **Обложка в строке меню** (artwork) and **Название трека в строке меню** (track title) independently. Both appear to the left of the playback indicator. Artwork is on by default and the title is off. Both preferences are saved.
 - **Left-click** to open the player. Artists, album and track title appear to the right of the artwork. Click an artist or album name to open its page.
 - Hover over the speaker in the top right corner to reveal the volume slider. Click the speaker to mute and click again to restore the previous volume.
+- **Equalizer** opens from the sliders icon to the left of the speaker. Choose a preset or adjust the seven bands from 60 Hz to 15 kHz in 1 dB steps by dragging or scrolling. Use the switch to hear the sound with or without EQ. Choose **Сохранить…** to make a preset. Settings are saved for each audio output. The EQ and peak protection run inside the player.
 - The buttons below the artwork are Dislike, Shuffle, Previous, Play or Pause, Next, Track Radio and Like. Disliking a song skips it. Hover over the seek bar below the buttons to preview the time at the pointer.
 - **Моя волна** to the left of the tabs starts your personal station or resumes it if paused.
 - **Track radio** starts a station based on the current track. Click the radio icon next to Like, then click again to return to My Wave.
@@ -85,8 +86,8 @@ UI language is Russian (so is the target audience of Yandex Music).
 
 Requires macOS 13+ and an active Yandex Plus subscription.
 
-1. [Download the ZIP](https://github.com/westakofgit/mywavebar/releases/latest/download/MyWaveBar-Yandex-Music.app.zip) and unzip it.
-2. Move **MyWaveBar Yandex Music.app** to Applications and open it. Look for its icon in the menu bar.
+1. [Download the ZIP](https://github.com/westakofgit/mywavebar/releases/latest/download/YaMusicBar.app.zip) and unzip it.
+2. Move **YaMusicBar.app** to Applications and open it. Look for its icon in the menu bar.
 3. If prompted, follow the sign-in instructions in the player. You can close the browser tab after authorization.
 
 The app has an ad-hoc signature without an Apple Developer ID. macOS may block the first launch. If you trust the source, use **Open Anyway** under System Settings → Privacy & Security.
@@ -97,14 +98,14 @@ Build from source (needs only Xcode Command Line Tools):
 git clone https://github.com/westakofgit/mywavebar.git
 cd mywavebar
 ./build.sh                      # universal arm64+x86_64 binary + .app bundle
-open "MyWaveBar Yandex Music.app"
+open YaMusicBar.app
 ```
 
 Autostart: right-click the menu-bar icon → «Запускать при входе» (registers a native Login Item via `SMAppService`).
 
 ## Token
 
-Use your own Yandex Music OAuth token. Paste it only into the app. MyWaveBar Yandex Music saves it in `~/.config/ymdl/token` (mode 600). The original MyWaveBar and ymdl share this file, so changing the saved token also affects those apps.
+Use your own Yandex Music OAuth token. Paste it only into the app. YaMusicBar saves it in `~/.config/ymdl/token` (mode 600). The original MyWaveBar and ymdl share this file, so changing the saved token also affects those apps.
 
 Lookup order: `$YANDEX_MUSIC_TOKEN` → `~/.config/ymdl/token` → `~/.secrets/yandex-music`.
 

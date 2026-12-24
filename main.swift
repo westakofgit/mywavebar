@@ -1,4 +1,4 @@
-// MyWaveBar Yandex Music — форк MyWaveBar от meduzkin с коллекцией, исполнителями и поиском.
+// YaMusicBar — форк MyWaveBar от meduzkin с коллекцией, исполнителями и поиском.
 //
 // Один бинарник, без зависимостей: неофициальный API Яндекс Музыки
 // (тот же, что у yandex-music-downloader/ymdl.py), стрим mp3 через AVPlayer.
@@ -10,6 +10,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import CoreAudio
 import CryptoKit
 import MediaPlayer
 import MediaToolbox
@@ -17,7 +18,8 @@ import os
 import ServiceManagement
 import SwiftUI
 
-let APP_VERSION = "0.17.1"
+let APP_NAME = "YaMusicBar"
+let APP_VERSION = "0.18.0"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -895,10 +897,341 @@ private struct PlaybackSnapshot: Codable {
     let history: [Track]
 }
 
+// MARK: - Эквалайзер
+
+private enum EqualizerBand {
+    static let frequencies = [60, 150, 400, 1000, 2500, 6000, 15000]
+    static let labels = ["60", "150", "400", "1k", "2,5k", "6k", "15k"]
+    static let range = -6...6
+    static let flat = [Int](repeating: 0, count: frequencies.count)
+
+    static func normalize(_ gains: [Int]) -> [Int] {
+        guard gains.count == frequencies.count else { return flat }
+        return gains.map { min(range.upperBound, max(range.lowerBound, $0)) }
+    }
+}
+
+private typealias EqualizerGains = SIMD8<Double>
+
+@MainActor
+private final class EqualizerModel: ObservableObject {
+    struct Profile: Codable, Equatable {
+        var enabled = false
+        var gains = EqualizerBand.flat
+    }
+
+    struct Preset: Codable {
+        let name: String
+        let gains: [Int]
+    }
+
+    static let presets = [
+        Preset(name: "Ровный", gains: EqualizerBand.flat),
+        Preset(name: "Рок", gains: [3, 2, -1, -2, 1, 3, 2]),
+        Preset(name: "Метал", gains: [2, 2, -2, -1, 3, 3, 1]),
+        Preset(name: "Поп", gains: [-1, 1, 2, 3, 2, 1, -1]),
+        Preset(name: "Басы", gains: [6, 4, 1, 0, 0, 0, 0]),
+        Preset(name: "Вокал", gains: [-3, -2, 0, 2, 4, 2, 0]),
+        Preset(name: "Электроника", gains: [4, 2, 0, -2, 0, 2, 4])
+    ]
+
+    @Published private(set) var profile = Profile()
+    @Published private(set) var outputName = "Системный выход"
+    @Published private(set) var savedPresets: [Preset] = []
+    let audioSettings = OSAllocatedUnfairLock(initialState: EqualizerGains.zero)
+
+    private let defaults = UserDefaults.standard
+    private var profiles: [String: Profile] = [:]
+    private var outputKey = "default"
+    private var outputListener: AudioObjectPropertyListenerBlock?
+    private var observedDevice: AudioObjectID?
+
+    private nonisolated static func address(_ selector: AudioObjectPropertySelector,
+                                            scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal)
+        -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    init() {
+        let decoder = PropertyListDecoder()
+        if let data = defaults.data(forKey: "equalizer.profiles"),
+           let saved = try? decoder.decode([String: Profile].self, from: data) {
+            profiles = saved.mapValues { Profile(enabled: $0.enabled, gains: EqualizerBand.normalize($0.gains)) }
+            profile = profiles[outputKey] ?? Profile()
+        }
+        if let data = defaults.data(forKey: "equalizer.presets"),
+           let saved = try? decoder.decode([Preset].self, from: data) {
+            savedPresets = saved.map { Preset(name: $0.name, gains: EqualizerBand.normalize($0.gains)) }
+        }
+
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in self?.refreshOutput() }
+        }
+        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener) == noErr {
+            outputListener = listener
+        }
+        refreshOutput()
+        updateAudio()
+    }
+
+    deinit {
+        guard let outputListener else { return }
+        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, outputListener)
+        if let observedDevice {
+            address = Self.address(kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeOutput)
+            AudioObjectRemovePropertyListenerBlock(observedDevice, &address, .main, outputListener)
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        save(Profile(enabled: enabled, gains: profile.gains))
+    }
+
+    func setGain(_ gain: Int, for band: Int) {
+        var gains = profile.gains
+        gains[band] = gain
+        save(Profile(enabled: true, gains: EqualizerBand.normalize(gains)))
+    }
+
+    func choose(_ preset: Preset) {
+        save(Profile(enabled: true, gains: preset.gains))
+    }
+
+    func reset() {
+        save(Profile(enabled: profile.enabled, gains: EqualizerBand.flat))
+    }
+
+    func savePreset(named title: String) {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let preset = Preset(name: name, gains: profile.gains)
+        if let i = savedPresets.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            savedPresets[i] = preset
+        } else {
+            savedPresets.append(preset)
+        }
+        if let data = try? PropertyListEncoder().encode(savedPresets) {
+            defaults.set(data, forKey: "equalizer.presets")
+        }
+    }
+
+    private func save(_ newProfile: Profile) {
+        guard newProfile != profile else { return }
+        profile = newProfile
+        updateAudio()
+        profiles[outputKey] = newProfile
+        if let data = try? PropertyListEncoder().encode(profiles) {
+            defaults.set(data, forKey: "equalizer.profiles")
+        }
+    }
+
+    private func updateAudio() {
+        var gains = EqualizerGains.zero
+        if profile.enabled {
+            for (i, gain) in profile.gains.enumerated() { gains[i] = Double(gain) }
+        }
+        audioSettings.withLock { [gains] in $0 = gains }
+    }
+
+    private func refreshOutput() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        var device = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &device) == noErr,
+              device != AudioObjectID(kAudioObjectUnknown) else { return }
+
+        address = Self.address(kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeOutput)
+        if let outputListener, observedDevice != device {
+            if let observedDevice {
+                AudioObjectRemovePropertyListenerBlock(observedDevice, &address, .main, outputListener)
+            }
+            observedDevice = nil
+            if AudioObjectHasProperty(device, &address),
+               AudioObjectAddPropertyListenerBlock(device, &address, .main, outputListener) == noErr {
+                observedDevice = device
+            }
+        }
+        var source: UInt32 = 0
+        let hasSource = AudioObjectHasProperty(device, &address)
+            && AudioObjectGetPropertyData(device, &address, 0, nil, &size, &source) == noErr
+
+        guard let uid = deviceString(kAudioDevicePropertyDeviceUID, device: device) else { return }
+        let key = hasSource ? "\(uid)/\(source)" : uid
+        guard key != outputKey else { return }
+        outputKey = key
+        outputName = deviceString(kAudioObjectPropertyName, device: device) ?? "Системный выход"
+        profile = profiles[key] ?? Profile()
+        updateAudio()
+    }
+
+    private func deviceString(_ selector: AudioObjectPropertySelector, device: AudioObjectID) -> String? {
+        var address = Self.address(selector)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value.map { $0.takeRetainedValue() as String }
+    }
+}
+
+private final class EqualizerDSP {
+    private struct Delay {
+        var first = EqualizerGains.zero
+        var second = EqualizerGains.zero
+    }
+
+    private struct Channel {
+        var current = Delay()
+        var next = Delay()
+    }
+
+    private struct Curve {
+        var b0 = EqualizerGains.zero
+        var b1 = EqualizerGains.zero
+        var b2 = EqualizerGains.zero
+        var a2 = EqualizerGains.zero
+        var bands: UInt8 = 0
+        var headroom = 1.0
+
+        init() {}
+
+        init(gains: EqualizerGains, rate: Double) {
+            var boost = 0.0
+            // Peaking EQ, RBJ Audio EQ Cookbook.
+            for (i, frequency) in EqualizerBand.frequencies.enumerated()
+                where Double(frequency) < rate * 0.49 && gains[i] != 0 {
+                let omega = 2 * Double.pi * Double(frequency) / rate
+                let alpha = sin(omega) / 2
+                let amplitude = pow(10.0, gains[i] / 40)
+                let scale = 1 / (1 + alpha / amplitude)
+                b0[i] = (1 + alpha * amplitude) * scale
+                b1[i] = -2 * cos(omega) * scale
+                b2[i] = (1 - alpha * amplitude) * scale
+                a2[i] = (1 - alpha / amplitude) * scale
+                bands |= UInt8(1) << i
+                boost = max(boost, gains[i])
+            }
+            headroom = pow(10.0, -boost / 20)
+        }
+
+        func filter(_ input: Double, delay: inout Delay) -> Double {
+            guard bands != 0, input.isFinite else { return input }
+            var output = input
+            var remaining = bands
+            while remaining != 0 {
+                let i = remaining.trailingZeroBitCount
+                remaining &= remaining - 1
+                let value = b0[i] * output + delay.first[i]
+                delay.first[i] = b1[i] * (output - value) + delay.second[i]
+                delay.second[i] = b2[i] * output - a2[i] * value
+                output = value
+            }
+            output *= headroom
+            // Мягко ограничиваем пики, которым не хватило запаса громкости.
+            let excess = abs(output) - 0.95
+            guard excess > 0 else { return output }
+            let peak = 0.95 + 0.05 * (excess / (excess + 0.05))
+            return output < 0 ? -peak : peak
+        }
+    }
+
+    private let settings: OSAllocatedUnfairLock<EqualizerGains>
+    private var channels: [Channel] = []
+    private var rate: Double = 0
+    private var gains = EqualizerGains.zero
+    private var current = Curve()
+    private var next = Curve()
+    private var fadeLength = 1
+    private var fadeRemaining = 0
+
+    init(settings: OSAllocatedUnfairLock<EqualizerGains>) {
+        self.settings = settings
+    }
+
+    func prepare(rate: Double, channelCount: Int) {
+        self.rate = rate
+        channels = [Channel](repeating: Channel(), count: channelCount)
+        fadeLength = max(1, Int(rate * 0.02))
+        fadeRemaining = 0
+        gains = settings.withLockIfAvailable { $0 } ?? gains
+        current = Curve(gains: gains, rate: rate)
+    }
+
+    func process(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, bytes: Int, discontinuity: Bool) {
+        if discontinuity {
+            gains = settings.withLockIfAvailable { $0 } ?? gains
+            current = Curve(gains: gains, rate: rate)
+            fadeRemaining = 0
+            for i in channels.indices { channels[i] = Channel() }
+        } else if fadeRemaining == 0, let gains = settings.withLockIfAvailable({ $0 }), gains != self.gains {
+            self.gains = gains
+            next = Curve(gains: gains, rate: rate)
+            fadeRemaining = fadeLength
+        }
+        guard current.bands != 0 || fadeRemaining != 0 else { return }
+
+        var channelCount = 0
+        for buffer in buffers {
+            let count = Int(buffer.mNumberChannels)
+            guard count > 0, buffer.mData != nil, frames <= Int(buffer.mDataByteSize) / (count * bytes) else { return }
+            channelCount += count
+        }
+        guard channelCount == channels.count else { return }
+
+        let fading = fadeRemaining > 0
+        let completed = fading && frames >= fadeRemaining
+        let fadeStart = fadeLength - fadeRemaining
+        var channel = 0
+        for buffer in buffers {
+            guard let data = buffer.mData else { return }
+            let stride = Int(buffer.mNumberChannels) * bytes
+            for lane in 0..<Int(buffer.mNumberChannels) {
+                var memory = channels[channel]
+                var offset = lane * bytes
+                for frame in 0..<frames {
+                    if bytes == 4 {
+                        let input = data.load(fromByteOffset: offset, as: Float.self)
+                        let result = sample(Double(input), memory: &memory, fading: fading, step: fadeStart + frame)
+                        data.storeBytes(of: Float(result), toByteOffset: offset, as: Float.self)
+                    } else {
+                        let input = data.load(fromByteOffset: offset, as: Int16.self)
+                        let result = sample(Double(input) / 32768, memory: &memory, fading: fading, step: fadeStart + frame)
+                        let pcm = Int16(clamping: Int((result * 32768).rounded()))
+                        data.storeBytes(of: pcm, toByteOffset: offset, as: Int16.self)
+                    }
+                    offset += stride
+                }
+                if completed { memory = Channel(current: memory.next) }
+                channels[channel] = memory
+                channel += 1
+            }
+        }
+        if fading {
+            fadeRemaining = max(0, fadeRemaining - frames)
+            if completed { current = next }
+        }
+    }
+
+    private func sample(_ input: Double, memory: inout Channel, fading: Bool, step: Int) -> Double {
+        guard fading else { return current.filter(input, delay: &memory.current) }
+        let to = next.filter(input, delay: &memory.next)
+        guard step < fadeLength else { return to }
+        let from = current.filter(input, delay: &memory.current)
+        return from + (to - from) * Double(step + 1) / Double(fadeLength)
+    }
+}
+
 // MARK: - Четыре полосы по декодированному звуку текущего AVPlayerItem
 
 private final class TrackMeter {
     typealias Bands = SIMD4<Float>
+    private let equalizer: EqualizerDSP
+
+    init(equalizerSettings: OSAllocatedUnfairLock<EqualizerGains>) {
+        equalizer = EqualizerDSP(settings: equalizerSettings)
+    }
 
     // Четыре полосовых фильтра второго порядка, отдельная память для каждого канала.
     private struct Filters {
@@ -944,7 +1277,7 @@ private final class TrackMeter {
     private func prepare(_ format: AudioStreamBasicDescription) {
         rate = 0
         let flags = format.mFormatFlags
-        guard format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate >= 8000,
+        guard format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate.isFinite, format.mSampleRate >= 8000,
               flags & kAudioFormatFlagIsBigEndian == 0 else { return }
         if flags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32 { sampleBytes = 4 }
         else if flags & kAudioFormatFlagIsSignedInteger != 0, format.mBitsPerChannel == 16 { sampleBytes = 2 }
@@ -952,11 +1285,18 @@ private final class TrackMeter {
         let channels = flags & kAudioFormatFlagIsNonInterleaved == 0 ? Int(format.mChannelsPerFrame) : 1
         guard format.mBytesPerFrame == channels * sampleBytes else { return }
         rate = format.mSampleRate
+        equalizer.prepare(rate: rate, channelCount: Int(format.mChannelsPerFrame))
         left = Filters(rate: rate)
         right = left
         sum = .zero
         count = 0
         windowLength = Int(rate / 50)
+    }
+
+    private func process(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, start: Double, discontinuity: Bool) {
+        guard rate > 0, frames > 0 else { return }
+        equalizer.process(buffers, frames: frames, bytes: sampleBytes, discontinuity: discontinuity)
+        measure(buffers, frames: frames, start: start)
     }
 
     private func measure(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, start: Double) {
@@ -1033,7 +1373,8 @@ private final class TrackMeter {
                 let status = MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flags, &range, written)
                 guard status == noErr else { written.pointee = 0; return }
                 let meter = Unmanaged<TrackMeter>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
-                meter.measure(UnsafeMutableAudioBufferListPointer(buffers), frames: written.pointee, start: range.start.seconds)
+                meter.process(UnsafeMutableAudioBufferListPointer(buffers), frames: written.pointee, start: range.start.seconds,
+                              discontinuity: flags.pointee & kMTAudioProcessingTapFlag_StartOfStream != 0)
             })
         let input = AVMutableAudioMixInputParameters(track: track)
         #if compiler(>=6.2)
@@ -1097,6 +1438,7 @@ final class PlayerModel: ObservableObject {
     @Published var station: String = DEFAULT_STATION
     @Published var seedTitle: String?
     @Published var volume: Float = UserDefaults.standard.object(forKey: "volume") as? Float ?? 0.8
+    fileprivate let equalizer = EqualizerModel()
     @Published var statusLine: String = ""
     @Published var isScrubbing = false
     @Published var destinations: [Destination] = []
@@ -1809,7 +2151,7 @@ final class PlayerModel: ObservableObject {
                 let audio = try? await item.asset.loadTracks(withMediaType: .audio).first
                 guard itemID == ticket else { return }
                 if let audio {
-                    let analyzer = TrackMeter()
+                    let analyzer = TrackMeter(equalizerSettings: equalizer.audioSettings)
                     if analyzer.install(on: item, track: audio) { meter = analyzer }
                 }
                 endObserver = NotificationCenter.default.addObserver(
@@ -3282,24 +3624,181 @@ struct TrackRows: View {
     }
 }
 
+private struct EqualizerSlider: NSViewRepresentable {
+    let frequency: Int
+    let gain: Int
+    let onChange: (Int) -> Void
+
+    final class Control: NSSlider {
+        var onChange: ((Int) -> Void)?
+        private var wheelRemainder: CGFloat = 0
+
+        @objc func applyValue() {
+            let gain = Int(doubleValue.rounded())
+            doubleValue = Double(gain)
+            onChange?(gain)
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            let dy = event.scrollingDeltaY
+            guard event.momentumPhase.isEmpty, abs(dy) > abs(event.scrollingDeltaX) else { return }
+            let direction = event.isDirectionInvertedFromDevice ? -dy : dy
+            if event.phase.contains(.began) { wheelRemainder = 0 }
+            let step: Double
+            if event.hasPreciseScrollingDeltas {
+                wheelRemainder += direction / 12
+                let whole = wheelRemainder.rounded(.towardZero)
+                wheelRemainder -= whole
+                step = Double(whole)
+            } else {
+                step = direction > 0 ? 1 : -1
+            }
+            guard step != 0 else { return }
+            doubleValue = min(maxValue, max(minValue, doubleValue + step))
+            applyValue()
+        }
+    }
+
+    func makeNSView(context: Context) -> Control {
+        let control = Control(frame: NSRect(x: 0, y: 0, width: 26, height: 66))
+        control.controlSize = .small
+        control.minValue = Double(EqualizerBand.range.lowerBound)
+        control.maxValue = Double(EqualizerBand.range.upperBound)
+        control.isContinuous = true
+        control.altIncrementValue = 1
+        control.trackFillColor = NSColor.systemPink
+        control.appearance = NSAppearance(named: .darkAqua)
+        control.target = control
+        control.action = #selector(Control.applyValue)
+        control.setAccessibilityLabel("\(frequency) Гц")
+        return control
+    }
+
+    func updateNSView(_ control: Control, context: Context) {
+        control.doubleValue = Double(gain)
+        control.toolTip = "\(frequency) Гц · \(gain) дБ"
+        control.onChange = onChange
+    }
+}
+
+private struct EqualizerView: View {
+    @ObservedObject var model: EqualizerModel
+    @State private var namingPreset = false
+    @State private var presetName = ""
+    @FocusState private var editingName: Bool
+
+    private var name: String { presetName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var existingName: Bool {
+        model.savedPresets.contains { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    var body: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Эквалайзер").font(.system(size: 12, weight: .semibold))
+                    Text(model.outputName)
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                        .lineLimit(1).help(model.outputName)
+                }
+                Spacer()
+                Menu("Пресеты") {
+                    ForEach(EqualizerModel.presets, id: \.name) { preset in
+                        Button(preset.name) { model.choose(preset) }
+                    }
+                    if !model.savedPresets.isEmpty {
+                        Divider()
+                        ForEach(model.savedPresets, id: \.name) { preset in
+                            Button(preset.name) { model.choose(preset) }
+                        }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                Toggle("Эквалайзер", isOn: Binding(get: { model.profile.enabled }, set: model.setEnabled))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.mini).tint(.pink)
+            }
+
+            HStack(spacing: 4) {
+                ForEach(EqualizerBand.frequencies.indices, id: \.self) { i in
+                    let gain = model.profile.gains[i]
+                    VStack(spacing: 3) {
+                        Text(gain > 0 ? "+\(gain)" : "\(gain)")
+                            .font(.system(size: 10, weight: .medium)).monospacedDigit()
+                            .foregroundColor(gain == 0 ? .secondary : .pink)
+                            .accessibilityHidden(true)
+                        EqualizerSlider(frequency: EqualizerBand.frequencies[i], gain: gain) { model.setGain($0, for: i) }
+                            .frame(width: 26, height: 66)
+                        Text(EqualizerBand.labels[i])
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+
+            HStack(spacing: 8) {
+                if namingPreset {
+                    TextField("Название пресета", text: $presetName)
+                        .focused($editingName)
+                        .onSubmit(savePreset)
+                    Button("Отмена") { namingPreset = false }
+                    Button(existingName ? "Обновить" : "Сохранить", action: savePreset)
+                        .disabled(name.isEmpty)
+                } else {
+                    Spacer()
+                    Button("Сбросить") { model.reset() }
+                        .disabled(model.profile.gains == EqualizerBand.flat)
+                    Button("Сохранить…") {
+                        presetName = ""
+                        namingPreset = true
+                    }
+                }
+            }
+            .controlSize(.small)
+            .onChange(of: namingPreset) { editing in
+                if editing { editingName = true }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12).padding(.bottom, 8)
+    }
+
+    private func savePreset() {
+        guard !name.isEmpty else { return }
+        model.savePreset(named: name)
+        namingPreset = false
+    }
+}
+
 struct PlayerView: View {
     static let panelWidth: CGFloat = 368
     @ObservedObject var model: PlayerModel
+    @ObservedObject private var equalizer: EqualizerModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playHovering = false
     @State private var coverHovering = false
     @State private var albumHovering = false
     @State private var volumeHovering = false
     @State private var editingVolume = false
+    @State private var showsEqualizer = false
     @State private var backdrop: NSImage?
     @AppStorage("librarySection") private var section = ""
     @AppStorage("playlistExpanded") private var playlistExpanded = false
+
+    init(model: PlayerModel) {
+        self.model = model
+        equalizer = model.equalizer
+    }
 
     var body: some View {
         Group {
             if model.hasToken {
                 VStack(spacing: 0) {
                     if let track = model.current { playerBody(track) } else { idleBody }
+                    if showsEqualizer { EqualizerView(model: equalizer) }
                     if let favorites = model.favorites {
                         LibraryView(model: model, favorites: favorites, section: $section)
                             .id(ObjectIdentifier(favorites.client))
@@ -3313,10 +3812,13 @@ struct PlayerView: View {
         .frame(width: Self.panelWidth)
         .background(backgroundLayer)
         .overlay(alignment: .topTrailing) {
-            if model.hasToken { volumeControl.padding(6) }
+            if model.hasToken { audioControls.padding(6) }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .environment(\.colorScheme, .dark)
+        .onChange(of: showsEqualizer) { _ in
+            DispatchQueue.main.async { model.onTick?() }
+        }
         .onChange(of: section) { value in
             if value == "queue" { playlistExpanded = true }
             else if value.isEmpty || model.activeList != nil { playlistExpanded = false }
@@ -3438,7 +3940,7 @@ struct PlayerView: View {
                     ArtistLinks(model: model, track: track)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white.opacity(0.84))
-                        .padding(.trailing, 24)
+                        .padding(.trailing, 40)
                     if !track.album.isEmpty {
                         Button {
                             if let album = track.linkedAlbum { model.openAlbum(album) }
@@ -3585,7 +4087,7 @@ struct PlayerView: View {
         .accessibilityLabel(label)
     }
 
-    private var volumeControl: some View {
+    private var audioControls: some View {
         let active = volumeHovering || editingVolume
         return HStack(spacing: 4) {
             if active {
@@ -3601,6 +4103,14 @@ struct PlayerView: View {
                 .padding(.leading, 10)
                 .transition(.opacity)
             }
+            HoverIcon(symbol: "slider.vertical.3", size: 12,
+                      color: equalizer.profile.enabled ? .pink : .white, idleOpacity: showsEqualizer ? 1 : 0.65,
+                      help: showsEqualizer ? "Скрыть эквалайзер" : "Показать эквалайзер") {
+                showsEqualizer.toggle()
+            }
+            .background(.white.opacity(showsEqualizer ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityLabel(showsEqualizer ? "Скрыть эквалайзер" : "Показать эквалайзер")
+            .accessibilityValue(equalizer.profile.enabled ? "Включён" : "Выключен")
             Button(action: model.toggleMute) {
                 Image(systemName: volumeSymbol)
                     .font(.system(size: 12, weight: .semibold))
@@ -3609,6 +4119,7 @@ struct PlayerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { if $0 { volumeHovering = true } }
             .help(model.volume == 0 ? "Включить звук" : "Выключить звук")
             .accessibilityLabel("Громкость плеера")
             .accessibilityValue("\(Int((model.volume * 100).rounded()))%")
@@ -3622,7 +4133,7 @@ struct PlayerView: View {
         }
         .background(.black.opacity(active ? 0.85 : 0), in: Capsule())
         .contentShape(Rectangle())
-        .onHover { volumeHovering = $0 }
+        .onHover { if !$0 { volumeHovering = false } }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
     }
 
@@ -3920,7 +4431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateTrayDetails(btn)
         btn.toolTip = model.current.map { "\($0.title) — \($0.artist)\n\($0.album)\n\(fmtTime(model.elapsed)) / \(fmtTime($0.durationSec))" }
-            ?? (model.hasToken ? "MyWaveBar Yandex Music" : "MyWaveBar Yandex Music — нужен токен (клик)")
+            ?? (model.hasToken ? APP_NAME : "\(APP_NAME) — нужен токен (клик)")
         btn.setAccessibilityLabel(btn.toolTip)
 
         if let a = anchored, a.isVisible, let cv = a.contentView {
@@ -4080,8 +4591,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func installUpdate(_ rel: GHRelease) {
         let appPath = Bundle.main.bundlePath
+        let archive = rel.assets.first { $0.name == "\(APP_NAME).app.zip" }
+            ?? rel.assets.first { $0.name.hasSuffix(".zip") }
         guard appPath.hasSuffix(".app"),
-              let asset = rel.assets.first(where: { $0.name.hasSuffix(".zip") }),
+              let asset = archive,
               let url = URL(string: asset.browser_download_url) else {
             // dev-режим (голый бинарник) или нет zip-ассета — просто откроем Releases
             if let u = URL(string: "https://github.com/\(REPO_SLUG)/releases") { NSWorkspace.shared.open(u) }
@@ -4123,7 +4636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func alertInfo(_ text: String) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = "MyWaveBar Yandex Music"
+        a.messageText = APP_NAME
         a.informativeText = text
         a.runModal()
     }
@@ -4194,7 +4707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(withTitle: "Проверить обновления…",
                          action: #selector(menuCheckUpdates), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: "MyWaveBar Yandex Music v\(APP_VERSION)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "\(APP_NAME) v\(APP_VERSION)", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         statusItem.menu = menu
