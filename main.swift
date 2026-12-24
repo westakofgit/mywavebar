@@ -19,7 +19,7 @@ import ServiceManagement
 import SwiftUI
 
 let APP_NAME = "YaMusicBar"
-let APP_VERSION = "0.18.0"
+let APP_VERSION = "0.18.1"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -1093,12 +1093,10 @@ private final class EqualizerDSP {
         var b2 = EqualizerGains.zero
         var a2 = EqualizerGains.zero
         var bands: UInt8 = 0
-        var headroom = 1.0
 
         init() {}
 
         init(gains: EqualizerGains, rate: Double) {
-            var boost = 0.0
             // Peaking EQ, RBJ Audio EQ Cookbook.
             for (i, frequency) in EqualizerBand.frequencies.enumerated()
                 where Double(frequency) < rate * 0.49 && gains[i] != 0 {
@@ -1111,9 +1109,7 @@ private final class EqualizerDSP {
                 b2[i] = (1 - alpha * amplitude) * scale
                 a2[i] = (1 - alpha / amplitude) * scale
                 bands |= UInt8(1) << i
-                boost = max(boost, gains[i])
             }
-            headroom = pow(10.0, -boost / 20)
         }
 
         func filter(_ input: Double, delay: inout Delay) -> Double {
@@ -1128,8 +1124,7 @@ private final class EqualizerDSP {
                 delay.second[i] = b2[i] * output - a2[i] * value
                 output = value
             }
-            output *= headroom
-            // Мягко ограничиваем пики, которым не хватило запаса громкости.
+            // Мягко ограничиваем только пики вблизи предельного уровня.
             let excess = abs(output) - 0.95
             guard excess > 0 else { return output }
             let peak = 0.95 + 0.05 * (excess / (excess + 0.05))
