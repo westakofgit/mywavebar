@@ -70,12 +70,12 @@ To turn off autoplay, right-click the menu bar icon and uncheck **Включат
 - Right-click the player icon to toggle **Обложка в строке меню** (artwork) and **Название трека в строке меню** (track title) independently. Both appear to the left of the playback indicator. Artwork is on by default and the title is off. Both preferences are saved.
 - **Left-click** to open the player. Artists, album and track title appear to the right of the artwork. Click an artist or album name to open its page.
 - Hover over the speaker in the top right corner to reveal the volume slider. Click the speaker to mute and click again to restore the previous volume.
-- **Equalizer** opens from the sliders icon to the left of the speaker. Choose a preset or adjust the seven bands from 60 Hz to 15 kHz in 1 dB steps by dragging or scrolling. Use the switch to hear the sound with or without EQ. Choose **Сохранить…** to make a preset. Settings are saved for each audio output. Boost applies to the selected frequency band, with soft limiting on peaks near the maximum level.
+- **Equalizer** opens from the sliders icon to the left of the speaker. Choose a preset or adjust the seven bands from 60 Hz to 15 kHz in 1 dB steps by dragging or scrolling. Use the switch to hear the sound with or without EQ. Choose **Сохранить…** to make a preset. The EQ curve is saved for each audio output. **Ограничивать пики** turns on soft peak limiting across outputs. It is off by default.
 - The buttons below the artwork are Dislike, Shuffle, Previous, Play or Pause, Next, Track Radio and Like. Disliking a song skips it. Hover over the seek bar below the buttons to preview the time at the pointer.
 - **Моя волна** to the left of the tabs starts your personal station or resumes it if paused.
 - **Track radio** starts a station based on the current track. Click the radio icon next to Like, then click again to return to My Wave.
 - Hover over the artwork and click **↗** to open the current song on music.yandex.ru in your browser and pause local playback. Click the artwork itself to browse the album in the player.
-- **Right-click** the menu bar icon for track actions, display preferences, launch at login, token settings and Quit.
+- **Right-click** the menu bar icon for track actions, display preferences, launch at login, token settings and Quit. Click the YaMusicBar version entry to open the GitHub repository.
 - **System Now Playing integration** — media keys, AirPods controls and the Control Center widget all work.
 - The player sends radio feedback only while playing a station.
 - **Updates** come from this fork's GitHub releases. The player looks for updates every six hours and offers them in the right-click menu.

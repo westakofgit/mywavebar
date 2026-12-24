@@ -19,7 +19,7 @@ import ServiceManagement
 import SwiftUI
 
 let APP_NAME = "YaMusicBar"
-let APP_VERSION = "0.18.1"
+let APP_VERSION = "0.18.2"
 let API_BASE = "https://api.music.yandex.net"
 let SIGN_SECRET = "XGRlBW9FXlekgbPrRHuSiA"
 let DEFAULT_STATION = "user:onyourwave"
@@ -913,6 +913,11 @@ private enum EqualizerBand {
 
 private typealias EqualizerGains = SIMD8<Double>
 
+private struct EqualizerSettings: Equatable, Sendable {
+    var gains = EqualizerGains.zero
+    var limitsPeaks = false
+}
+
 @MainActor
 private final class EqualizerModel: ObservableObject {
     struct Profile: Codable, Equatable {
@@ -938,7 +943,13 @@ private final class EqualizerModel: ObservableObject {
     @Published private(set) var profile = Profile()
     @Published private(set) var outputName = "Системный выход"
     @Published private(set) var savedPresets: [Preset] = []
-    let audioSettings = OSAllocatedUnfairLock(initialState: EqualizerGains.zero)
+    @Published var limitsPeaks = UserDefaults.standard.bool(forKey: "equalizer.limitsPeaks") {
+        didSet {
+            defaults.set(limitsPeaks, forKey: "equalizer.limitsPeaks")
+            updateAudio()
+        }
+    }
+    let audioSettings = OSAllocatedUnfairLock(initialState: EqualizerSettings())
 
     private let defaults = UserDefaults.standard
     private var profiles: [String: Profile] = [:]
@@ -1032,7 +1043,8 @@ private final class EqualizerModel: ObservableObject {
         if profile.enabled {
             for (i, gain) in profile.gains.enumerated() { gains[i] = Double(gain) }
         }
-        audioSettings.withLock { [gains] in $0 = gains }
+        let settings = EqualizerSettings(gains: gains, limitsPeaks: limitsPeaks)
+        audioSettings.withLock { $0 = settings }
     }
 
     private func refreshOutput() {
@@ -1093,10 +1105,13 @@ private final class EqualizerDSP {
         var b2 = EqualizerGains.zero
         var a2 = EqualizerGains.zero
         var bands: UInt8 = 0
+        var limitsPeaks = false
 
         init() {}
 
-        init(gains: EqualizerGains, rate: Double) {
+        init(settings: EqualizerSettings, rate: Double) {
+            let gains = settings.gains
+            limitsPeaks = settings.limitsPeaks
             // Peaking EQ, RBJ Audio EQ Cookbook.
             for (i, frequency) in EqualizerBand.frequencies.enumerated()
                 where Double(frequency) < rate * 0.49 && gains[i] != 0 {
@@ -1124,6 +1139,7 @@ private final class EqualizerDSP {
                 delay.second[i] = b2[i] * output - a2[i] * value
                 output = value
             }
+            guard limitsPeaks else { return output }
             // Мягко ограничиваем только пики вблизи предельного уровня.
             let excess = abs(output) - 0.95
             guard excess > 0 else { return output }
@@ -1132,16 +1148,16 @@ private final class EqualizerDSP {
         }
     }
 
-    private let settings: OSAllocatedUnfairLock<EqualizerGains>
+    private let settings: OSAllocatedUnfairLock<EqualizerSettings>
     private var channels: [Channel] = []
     private var rate: Double = 0
-    private var gains = EqualizerGains.zero
+    private var applied = EqualizerSettings()
     private var current = Curve()
     private var next = Curve()
     private var fadeLength = 1
     private var fadeRemaining = 0
 
-    init(settings: OSAllocatedUnfairLock<EqualizerGains>) {
+    init(settings: OSAllocatedUnfairLock<EqualizerSettings>) {
         self.settings = settings
     }
 
@@ -1150,19 +1166,19 @@ private final class EqualizerDSP {
         channels = [Channel](repeating: Channel(), count: channelCount)
         fadeLength = max(1, Int(rate * 0.02))
         fadeRemaining = 0
-        gains = settings.withLockIfAvailable { $0 } ?? gains
-        current = Curve(gains: gains, rate: rate)
+        applied = settings.withLockIfAvailable { $0 } ?? applied
+        current = Curve(settings: applied, rate: rate)
     }
 
     func process(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, bytes: Int, discontinuity: Bool) {
         if discontinuity {
-            gains = settings.withLockIfAvailable { $0 } ?? gains
-            current = Curve(gains: gains, rate: rate)
+            applied = settings.withLockIfAvailable { $0 } ?? applied
+            current = Curve(settings: applied, rate: rate)
             fadeRemaining = 0
             for i in channels.indices { channels[i] = Channel() }
-        } else if fadeRemaining == 0, let gains = settings.withLockIfAvailable({ $0 }), gains != self.gains {
-            self.gains = gains
-            next = Curve(gains: gains, rate: rate)
+        } else if fadeRemaining == 0, let requested = settings.withLockIfAvailable({ $0 }), requested != applied {
+            applied = requested
+            next = Curve(settings: requested, rate: rate)
             fadeRemaining = fadeLength
         }
         guard current.bands != 0 || fadeRemaining != 0 else { return }
@@ -1224,7 +1240,7 @@ private final class TrackMeter {
     typealias Bands = SIMD4<Float>
     private let equalizer: EqualizerDSP
 
-    init(equalizerSettings: OSAllocatedUnfairLock<EqualizerGains>) {
+    init(equalizerSettings: OSAllocatedUnfairLock<EqualizerSettings>) {
         equalizer = EqualizerDSP(settings: equalizerSettings)
     }
 
@@ -3742,7 +3758,11 @@ private struct EqualizerView: View {
                     Button(existingName ? "Обновить" : "Сохранить", action: savePreset)
                         .disabled(name.isEmpty)
                 } else {
-                    Spacer()
+                    Toggle("Ограничивать пики", isOn: $model.limitsPeaks)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .help("Смягчать пики эквалайзера возле предельного уровня")
+                    Spacer(minLength: 4)
                     Button("Сбросить") { model.reset() }
                         .disabled(model.profile.gains == EqualizerBand.flat)
                     Button("Сохранить…") {
@@ -4702,7 +4722,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(withTitle: "Проверить обновления…",
                          action: #selector(menuCheckUpdates), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: "\(APP_NAME) v\(APP_VERSION)", action: nil, keyEquivalent: "")
+        let repository = menu.addItem(withTitle: "\(APP_NAME) v\(APP_VERSION) ↗",
+                                      action: #selector(menuOpenRepository), keyEquivalent: "")
+        repository.target = self
+        repository.toolTip = "Открыть репозиторий YaMusicBar на GitHub"
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         statusItem.menu = menu
@@ -4714,6 +4737,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func menuToggleAutoplay() { model.autoplaySimilar.toggle() }
     @objc func menuTrackStation() { model.startWaveFromCurrent() }
     @objc func menuOpenInBrowser() { model.openInBrowser() }
+    @objc func menuOpenRepository() {
+        if let url = URL(string: "https://github.com/\(REPO_SLUG)") { NSWorkspace.shared.open(url) }
+    }
     @objc func menuOpenTrackPage(_ sender: NSMenuItem) {
         switch sender.representedObject {
         case let artist as YMArtist: model.openArtist(artist)
